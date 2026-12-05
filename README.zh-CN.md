@@ -44,26 +44,16 @@
 
 ## 本分支新增的 Coding 工具
 
-本分支在原有 `run` / `wait` / `session` 原语之外，新增一层 ZCode 风格的扁平 coding 工具。远端客户端可以直接调用这些工具，不必为每个文件操作写 JavaScript。
+本分支在 `run` / `wait` / `session` 原语之外，新增一层 ZCode 风格的 coding 工具：
 
-| 工具 | 用途 | 限制 |
-| --- | --- | --- |
-| `Read` | 带行号读取文件 | 每次 2,000 行；输出上限 1 MiB；支持 `offset` / `limit` 分页 |
-| `Write` | 新建或整体覆盖文件 | 已存在文件必须先读；文件上限 8 MiB |
-| `Edit` | 精确字符串替换 | 默认必须唯一匹配，`replace_all` 可全部替换；必须先读 |
-| `ApplyPatch` | 结构化 `*** Begin Patch` 补丁 | 文件上限 8 MiB；保留原文本编码 |
-| `Bash` | 执行 shell 命令 | 本地默认 120 秒，远端默认 15 秒；最大 600 秒；前台超时自动转后台 |
-| `TaskOutput` | 读取或等待后台任务 | 默认阻塞 30 秒；返回完整输出文件路径 |
-| `TaskStop` | 终止后台任务 | — |
-| `Glob` | 按模式查找文件 | 最多 100 条 |
-| `Grep` | ripgrep 内容搜索 | 默认 250 行；支持 `offset` / `head_limit` |
-| `Skill` | 从本地 skills 目录加载技能 | 内容上限 100 KB |
+- `Read`、`Write`、`Edit`、`ApplyPatch`：文件读取与精确修改
+- `Bash`、`TaskOutput`、`TaskStop`：shell 命令与后台任务
+- `Glob`、`Grep`：文件与内容搜索
+- `Skill`：加载本地技能
 
-`Bash` 成功输出超过 30 KB 时，会写入 artifact 文件并返回路径，同时给出 2 KB 预览；失败输出超过约 11K 字符时，保留首尾各 5,000 字符，并附上完整输出路径。
+这些工具是对现有文件与进程服务的薄封装；具体限制和超时以各工具描述为准。
 
-本地 ZCode MCP 配置中定义的上游服务器，也会以 `mcp__<server>__<tool>` 的形式暴露（例如 `mcp__figma__get_figma_data`、`mcp__mineru__parse_documents`）。
-
-`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等完整 SDK 操作。
+`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等操作。本地 ZCode MCP 配置中定义的上游服务器，也会以 `mcp__<server>__<tool>` 的形式暴露（例如 Figma、MinerU）。
 
 ---
 

@@ -44,26 +44,16 @@ Most MCP setups scatter 30+ flat single-step tools across separate per-IDE Node/
 
 ## Coding Tools in This Branch
 
-This branch adds a ZCode-style flat tool layer next to the existing `run` / `wait` / `session` primitives. Remote clients can call these tools directly instead of writing JavaScript for every file operation.
+This branch adds a ZCode-style coding layer alongside the `run` / `wait` / `session` primitives:
 
-| Tool | Purpose | Limits |
-| --- | --- | --- |
-| `Read` | Read a file with line numbers | 2,000 lines per call; 1 MiB output; `offset` / `limit` paging |
-| `Write` | Create or replace a file | Existing files must be read first; 8 MiB file limit |
-| `Edit` | Exact string replacement | Must match exactly and uniquely unless `replace_all` is set; read first |
-| `ApplyPatch` | Structured `*** Begin Patch` hunks | 8 MiB file limit; preserves the original text encoding |
-| `Bash` | Run a shell command | 120 s default locally; 15 s default on remote wires; 600 s max; foreground timeout moves the command to the background |
-| `TaskOutput` | Read or wait for a background task | 30 s default block; full output file path is returned |
-| `TaskStop` | Terminate a background task | — |
-| `Glob` | Find files by pattern | Up to 100 results |
-| `Grep` | Ripgrep content search | 250 lines by default; `offset` / `head_limit` |
-| `Skill` | Load a skill from the local skills directory | 100 KB content limit |
+- `Read`, `Write`, `Edit`, `ApplyPatch` — file reading and precise edits
+- `Bash`, `TaskOutput`, `TaskStop` — shell commands and background tasks
+- `Glob`, `Grep` — file and content search
+- `Skill` — load a local skill
 
-`Bash` writes successful output above 30 KB to an artifact file and returns the path, with a 2 KB preview. When a failed command produces more than about 11K characters, the result keeps the first 5,000 and last 5,000 characters and appends the full output path.
+These tools are thin wrappers around the existing filesystem and process services. Exact limits and timeouts are documented in each tool's description.
 
-When the local ZCode MCP configuration defines upstream servers, their tools are exposed as `mcp__<server>__<tool>` (for example `mcp__figma__get_figma_data` and `mcp__mineru__parse_documents`).
-
-The `run` primitive remains available with its full SDK for browser, desktop, process, filesystem, and image work.
+The `run` primitive remains available for browser, desktop, process, filesystem, and image work. When the local ZCode MCP configuration defines upstream servers, their tools are exposed as `mcp__<server>__<tool>` (for example Figma and MinerU).
 
 ---
 
