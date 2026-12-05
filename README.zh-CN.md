@@ -2,7 +2,7 @@
 
 # Local Runtime MCP (`lrmcp`)
 
-**一枚单文件常驻守护进程，让本地与云端 MCP 客户端通过 4 个正交原语和有状态并发 JS 编排引擎，统一掌控你的本机进程、原子文件、完整 Chrome DevTools（原生根级 CDP + 进程级 `Tracing.start`）与 Windows 原生桌面。**
+**一枚单文件常驻守护进程，让本地与云端 MCP 客户端通过以 `run` / `wait` / `session` 为核心的少量原语和有状态并发 JS 编排引擎，统一掌控你的本机进程、原子文件、完整 Chrome DevTools（原生根级 CDP + 进程级 `Tracing.start`）与 Windows 原生桌面。**
 
 > **公开分支。** 这是 [ChasePassion](https://github.com/ChasePassion) 维护的
 > [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp) 公开分支。
@@ -19,7 +19,7 @@
 
 [English](README.md) · **简体中文**
 
-[为什么选 `lrmcp`](#为什么选-lrmcp) · [Coding 工具](#本分支新增的-coding-工具) · [大一统架构](#大一统架构) · [4 个正交原语](#4-个正交原语) · [快速上手](#快速上手) · [远程隧道与 OAuth](#远程隧道与-oauth) · [Web & App MCP 沉淀](#web-mcp--app-mcp-正向沉淀) · [活动台与审计](#活动台与审计) · [安全与许可](#安全隐私与许可)
+[为什么选 `lrmcp`](#为什么选-lrmcp) · [Coding 工具](#本分支新增的-coding-工具) · [大一统架构](#大一统架构) · [核心原语](#核心原语与扩展工具) · [快速上手](#快速上手) · [远程隧道与 OAuth](#远程隧道与-oauth) · [Web & App MCP 沉淀](#web-mcp--app-mcp-正向沉淀) · [活动台与审计](#活动台与审计) · [安全与许可](#安全隐私与许可)
 
 </div>
 
@@ -29,14 +29,14 @@
 
 传统 MCP 方案把几十个扁平单步工具塞进各自独立的 Node/Python 子进程：每读一个文件、点一次按钮、查一条网络请求都要往返大模型一轮，把几十 KB 原始 DOM 和 JSON 倒进上下文；每换一个 IDE 或重启会话，Edge/Chrome 还得反复弹一次远程调试授权框。
 
-`lrmcp` 把整套能力收敛进**一枚 ~33 MB、零外部运行时依赖的 Go 单二进制守护进程**（内嵌 Rust Windows UIA 引擎 + SQLite WAL/FTS5 审计库 + 本地活动台 `/ui`），对外仅暴露 **4 个正交原语**：
+`lrmcp` 把整套能力收敛进**一枚 ~33 MB、零外部运行时依赖的 Go 单二进制守护进程**（内嵌 Rust Windows UIA 引擎 + SQLite WAL/FTS5 审计库 + 本地活动台 `/ui`），对外提供以 **`run` / `wait` / `session`** 为核心的少量原语，以及额外的 coding 工具：
 
 | 维度 | 传统扁平 MCP / `chrome-devtools-mcp` | `lrmcp`（v18） |
 | --- | --- | --- |
-| **工具门面** | 25–40 个零散工具，Schema 臃肿、单步串行往返 | **4 个正交原语**（`run`、`wait`、`session`、`capability_propose`）+ **本分支新增的 ZCode 风格 coding 工具**（见 [Coding 工具](#本分支新增的-coding-工具)）+ 主人审批的站点/软件协议 |
+| **工具门面** | 25–40 个零散工具，Schema 臃肿、单步串行往返 | **以 `run` / `wait` / `session` 为核心的原语** + **本分支新增的 ZCode 风格 coding 工具**（见 [Coding 工具](#本分支新增的-coding-工具)）+ 主人审批的站点/软件协议 |
 | **并发与状态** | 每步来回刷大模型，中间数据撑爆上下文 | **按会话常驻的并发 JS 引擎**（`Promise.allSettled`、AST 跨轮持久化、裸表达式回显）——内存内过滤，只吐精炼结果 |
 | **浏览器与 DevTools** | 每端独立 `npx`/Node 进程，换端反复弹窗；扩展 `chrome.debugger` 弹横幅冲突 | **全机唯一浏览器根级 CDP 长连接**（`DevToolsActivePort`）：点一次允许，全端共享免打扰。完整 DevTools + **进程级 `Tracing.start`** + 内核 Performance API + **AX 增量 Diff（体积 -77.8%）** |
-| **配套浏览器扩展** | 沉重的 `debugger` 调度器 | **瘦身零 `debugger` 扩展（~790 行 TS）**，仅管 Web Bridge 网页互联、主人 `L` 审批面板与原生 `tabGroups` |
+| **配套浏览器扩展** | 沉重的 `debugger` 调度器 | **瘦身零 `debugger` 扩展（~800 行 TS）**，仅管 Web Bridge 网页互联、主人 `L` 审批面板与原生 `tabGroups` |
 | **跨域协同与云端** | 仅限本地浏览器，各工具割裂 | 原生 `proc`（pipe/PTY）、SHA-256 原子 `fs`、`img`、Rust Windows WGC/UIA 桌面控制，外加热插拔 **OpenAI & Cloudflare 隧道** |
 | **治理与隐私** | 无跨端任务审计、常留僵尸标签页 | 嵌入式 **SQLite WAL + FTS5 审计**、本机 `/ui` 活动台、`session(done)` 自动回收临时页、**零外部遥测** |
 
@@ -51,9 +51,11 @@
 - `Glob`、`Grep`：文件与内容搜索
 - `Skill`：加载本地技能
 
-这些工具是对现有文件与进程服务的薄封装；具体限制和超时以各工具描述为准。
+多域并发仍以核心原语为主；coding 工具是面向文件操作的便利层。
 
-`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等操作。
+这些工具大多是对现有文件与进程服务的薄封装，`Skill` 读取本地技能定义；具体限制和超时以各工具描述为准。
+
+`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等操作。配置了上游 MCP 服务器时，它们的工具会以 `mcp__<server>__<tool>` 的形式暴露。
 
 ---
 
@@ -72,7 +74,7 @@ flowchart TB
     subgraph Runtime["② 本机唯一常驻核心（lrmcp 单二进制） ⇄ 零 debugger 轻扩展"]
         direction LR
         subgraph Daemon["lrmcp Go 单二进制守护进程（用户会话常驻）"]
-            MCP["4 个正交探索原语<br/>run · wait · session · capability_propose<br/>+ 已批准的 Web / App MCP 协议"]
+            MCP["核心原语<br/>run · wait · session<br/>+ Coding 工具<br/>+ 可选 capability_propose<br/>+ 已批准的 Web / App MCP 协议"]
             VM["有状态并发 JS 编排引擎（Goja AST）<br/>跨轮变量/类常驻 · Promise.allSettled<br/>严格 snake_case · help() · Web 全局对象"]
             CDP["原生 Go 浏览器根级 CDP 引擎<br/>全端共享单 WS · 零竞态开页<br/>AX Diff · Network · CSS · Tracing.start"]
             GOV["主权治理与审计<br/>SQLite WAL + FTS5 · /ui 活动台<br/>临时页自动回收 · SDK 级只读沙箱"]
@@ -80,7 +82,7 @@ flowchart TB
             VM --> CDP
             VM -. 审计流 .-> GOV
         end
-        Ext["瘦身扩展（~790 行 TS · 零 debugger）<br/>1. Web Bridge（:9315 网页零密钥反向调能力）<br/>2. 主人 L 审批与授权面板<br/>3. 原生 Tab Groups 标签组"]
+        Ext["瘦身扩展（~800 行 TS · 零 debugger）<br/>1. Web Bridge（:9315 网页零密钥反向调能力）<br/>2. 主人 L 审批与授权面板<br/>3. 原生 Tab Groups 标签组"]
         Daemon <-->|":9315 本机回环 WS+HTTP"| Ext
     end
 
@@ -99,14 +101,16 @@ flowchart TB
 
 ---
 
-## 4 个正交原语
+## 核心原语与扩展工具
 
 | 原语 | 职责 |
 | --- | --- |
-| **`run(title, code, done_title?, yield_ms?, max_output_bytes?)`** | 在当前会话的持久 JS 虚拟机里并发调度 `proc`、`fs`、`browser`、`desktop`、`img`、`caps`、`emitImage`、`print`、`sleep`、`help()` 以及标准 Web 全局对象（`URL`、`URLSearchParams`、`atob`、`btoa`、`setTimeout`、内嵌 IANA `tzdata` 的 `Intl.DateTimeFormat` 与 `Date.toLocale*String`）。顶层 `let`/`const`/`var`/`function`/`class` 跨轮保留；末尾裸表达式自动回显在 `cell.value`。 |
+| **`run(title, code, done_title?, yield_ms?, max_output_bytes?, session_id?, files?)`** | 在当前会话的持久 JS 虚拟机里并发调度 `proc`、`fs`、`browser`、`desktop`、`img`、`caps`、`emitImage`、`print`、`sleep`、`help()` 以及标准 Web 全局对象（`URL`、`URLSearchParams`、`atob`、`btoa`、`setTimeout`、内嵌 IANA `tzdata` 的 `Intl.DateTimeFormat` 与 `Date.toLocale*String`）。顶层 `let`/`const`/`var`/`function`/`class` 跨轮保留；末尾裸表达式自动回显在 `cell.value`。 |
 | **`wait(cell_id, yield_ms?, terminate?)`** | 续接耗时较长的执行单元、收集增量输出与图片，或随时一键终止。 |
 | **`session(action='start'\|'update'\|'done', ...)`** | 单次只读查询可直接调用 `run` 免开闭会话；多步任务或打开浏览器标签页时用 `start` 建立命名任务线，`done` 时自动关闭未移交用户的临时标签页并明确回传 `closed_tabs`。 |
-| **`capability_propose(name, definition, script)`** | 模型探索完某个网站后，把可复用步骤写成确定性脚本提交提案，经主人在扩展 `L` 面板审代码批准后正式生效。 |
+| **`capability_propose(name, definition, script)`** | 仅在启用能力目录时暴露。模型探索完某个网站后，把可复用步骤写成确定性脚本提交提案，经主人在扩展 `L` 面板审代码批准后正式生效。 |
+
+本分支还提供上文的 coding 工具。
 
 ### 一轮调用，多域真并发示例
 
@@ -153,7 +157,7 @@ const [snap, css, reqs] = await Promise.all([
   - `fs.search(path, query, { regex?, case_sensitive?, include_hidden?, max_results? }?)`
 - **`browser` 与 `TabHandle`** — 原生浏览器根级 CDP（自动发现 Edge/Chrome `DevToolsActivePort`）：
   - `browser.status()` · `browser.connect(browser_id?)` · `browser.tabs(browser_id? | { browser_id?, include_workers? }?)`
-  - `browser.open(url, { browser_id?, active?, session_name? }?)`（先建 `about:blank` → 附着开全观测域 → `Page.navigate` → 等加载完毕，零竞态不漏主文档）
+  - `browser.open(url, { browser_id?, active?, control_id?, session_name?, group? }?)`（先建 `about:blank` → 附着开全观测域 → `Page.navigate` → 等加载完毕，零竞态不漏主文档）
   - `browser.tab(id)` · `browser.cdp(method, params?, browser_id?)` · `browser.cleanup()`
   - `browser.traceStart({ browser_id?, tab_id?, reload?, ignore_cache?, categories? }?)` · `browser.traceStop(file_path?, browser_id?)`（`IO.read` 无损落盘原始轨迹 + 直接读取浏览器内核 Web Performance API：`ttfb_ms`、`fcp_ms`、`lcp_ms`、`dcl_ms`、`load_ms`、`cls`）
   - `tab.goto(url)` · `reload()` · `back()` · `forward()` · `close()` · `markHandoff()`
@@ -262,7 +266,7 @@ const [snap, css, reqs] = await Promise.all([
 `lrmcp` 把高成本、不稳定的网页摸索持续“编译”成可版本化迭代的确定性站点与软件协议：
 
 1. **探索**：先用 `run`（`tab.snapshot`、`tab.network`、`tab.eval`）摸清陌生网站或桌面软件。
-2. **提案**：通过 `capability_propose(name, definition, script)` 提交带精确域名与输入/输出 JSON Schema 的确定性脚本。
+2. **提案**：在启用能力目录时，通过 `capability_propose(name, definition, script)` 提交带精确域名与输入/输出 JSON Schema 的确定性脚本。
 3. **审批与复用**：主人在扩展 **`L` 面板** 审完代码点批准，即刻落盘至 `capabilities/<site>/`（Web MCP）或 `capabilities/<app>/`（App MCP）并热重载——底层直接走 Go 原生 CDP 执行并校验来源与 Schema，同时供所有 MCP 客户端（直接调用或在 `run` 内经 `caps.call(...)` 并发混编）与获得主人授权的网页（经 `:9315` **Web Bridge** 零密钥调用）共同复用。
 
 ---
@@ -301,7 +305,7 @@ Push-Location browser-extension
 npm ci && npm run build && npm test
 Pop-Location
 
-# 2. （Windows，仅在修改 Rust 桌面引擎时需要）构建内嵌工作器
+# 2. （Windows）构建内嵌 Rust UIA 工作器——全新克隆必须执行，修改 native/ 后也要重跑
 ./scripts/build-native.ps1
 
 # 3. 运行全量测试并编译单文件二进制

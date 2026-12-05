@@ -2,7 +2,7 @@
 
 # Local Runtime MCP (`lrmcp`)
 
-**One single-binary daemon for local & cloud MCP clients — stateful concurrent JS orchestration, native browser-level Chrome DevTools (CDP + `Tracing.start`), atomic OS control, and Windows UI Automation through 4 orthogonal primitives.**
+**One single-binary daemon for local & cloud MCP clients — stateful concurrent JS orchestration, native browser-level Chrome DevTools (CDP + `Tracing.start`), atomic OS control, and Windows UI Automation through a compact core of `run` / `wait` / `session` primitives, plus an additional coding layer.**
 
 > **Public branch.** This is [ChasePassion's](https://github.com/ChasePassion) public branch of
 > [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp).
@@ -19,7 +19,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Why `lrmcp`](#why-lrmcp) · [Coding Tools](#coding-tools-in-this-branch) · [Architecture](#architecture) · [4 Primitives](#the-4-orthogonal-primitives) · [Quick Start](#quick-start) · [Remote Tunnels](#remote-tunnels--oauth) · [Web & App MCP](#web-mcp--app-mcp-compilation) · [Activity Studio](#activity-studio--audit) · [Security](#security-privacy-and-license)
+[Why `lrmcp`](#why-lrmcp) · [Coding Tools](#coding-tools-in-this-branch) · [Architecture](#architecture) · [Core Primitives](#core-primitives-and-additional-tools) · [Quick Start](#quick-start) · [Remote Tunnels](#remote-tunnels--oauth) · [Web & App MCP](#web-mcp--app-mcp-compilation) · [Activity Studio](#activity-studio--audit) · [Security](#security-privacy-and-license)
 
 </div>
 
@@ -29,14 +29,14 @@
 
 Most MCP setups scatter 30+ flat single-step tools across separate per-IDE Node/Python subprocesses: every click, file read, and network check costs an LLM round-trip, dumps megabytes of raw DOM into context, and re-prompts your browser for remote debugging every time a client restarts.
 
-`lrmcp` collapses the entire stack into **one portable, zero-dependency Go binary** (`~33 MB`, embedded Rust Windows UIA worker + SQLite WAL/FTS5 audit engine + local Activity Studio) and **4 orthogonal primitives**:
+`lrmcp` collapses the entire stack into **one portable, zero-dependency Go binary** (`~33 MB`, embedded Rust Windows UIA worker + SQLite WAL/FTS5 audit engine + local Activity Studio) and a compact core of **`run` / `wait` / `session` primitives**, with additional coding tools:
 
 | Capability | Traditional Flat MCP / `chrome-devtools-mcp` | `lrmcp` (v18) |
 | --- | --- | --- |
-| **Tool surface** | 25–40 flat tools; large schemas & serial round-trips | **4 orthogonal primitives** (`run`, `wait`, `session`, `capability_propose`) + **ZCode-style coding tools in this branch** (see [Coding Tools](#coding-tools-in-this-branch)) + owner-approved site/app protocols |
+| **Tool surface** | 25–40 flat tools; large schemas & serial round-trips | **Core `run` / `wait` / `session` primitives** for multi-domain concurrency + **additional ZCode-style coding tools** in this branch (see [Coding Tools](#coding-tools-in-this-branch)) + owner-approved site/app protocols |
 | **Concurrency & state** | 1 step per turn; intermediate data bloats LLM context | **Persistent per-session JS VM** (`Promise.allSettled`, AST top-level persistence, REPL auto-return) — filter in memory, return only answers |
 | **Browser & DevTools** | Per-client `npx`/Node subprocess; re-prompts on reconnect; extension `chrome.debugger` banner conflicts | **One shared browser-root CDP WebSocket** (`DevToolsActivePort`): approve once, share across every local & cloud client. Full DevTools + **browser-process `Tracing.start`** + Web Performance API + **-77.8% AX incremental diff** |
-| **Companion extension** | Heavy debugger scheduler | **Slim zero-`debugger` extension (~790L TS)** strictly for Web Bridge, owner `L` approval panel, and native `tabGroups` |
+| **Companion extension** | Heavy debugger scheduler | **Slim zero-`debugger` extension (~800L TS)** strictly for Web Bridge, owner `L` approval panel, and native `tabGroups` |
 | **OS + Desktop + Cloud** | Browser-only, local stdio only | Native `proc` (pipe/PTY), SHA-256 atomic `fs`, `img`, Rust Windows WGC + UIA `desktop`, plus hot-plug **OpenAI & Cloudflare Tunnels** |
 | **Governance & telemetry** | No cross-client audit; orphan browser tabs | Embedded **SQLite WAL + FTS5 audit**, local `/ui` Activity Studio, `session(done)` auto-closes temp tabs, **zero external telemetry** |
 
@@ -51,9 +51,11 @@ This branch adds a ZCode-style coding layer alongside the `run` / `wait` / `sess
 - `Glob`, `Grep` — file and content search
 - `Skill` — load a local skill
 
-These tools are thin wrappers around the existing filesystem and process services. Exact limits and timeouts are documented in each tool's description.
+The core primitives remain the best choice for multi-domain concurrency; the coding tools are a convenience layer for file-centric work.
 
-The `run` primitive remains available for browser, desktop, process, filesystem, and image work.
+Most of these tools wrap the existing filesystem and process services; `Skill` reads local skill definitions. Exact limits and timeouts are documented in each tool's description.
+
+The `run` primitive remains available for browser, desktop, process, filesystem, and image work. When upstream MCP servers are configured, their tools are exposed as `mcp__<server>__<tool>`.
 
 ---
 
@@ -72,7 +74,7 @@ flowchart TB
     subgraph Runtime["2. Single Detached Daemon (lrmcp)  ⇄  Slim Extension"]
         direction LR
         subgraph Daemon["lrmcp Go Single Binary (User-Session Resident)"]
-            MCP["4 Orthogonal Primitives<br/>run · wait · session · capability_propose<br/>+ Approved Web / App MCP Tools"]
+            MCP["Core Primitives<br/>run · wait · session<br/>+ Coding Tools<br/>+ Optional capability_propose<br/>+ Approved Web / App MCP Tools"]
             VM["Stateful Concurrent JS VM (Goja AST)<br/>Cross-turn variables · Promise.allSettled<br/>Strict snake_case · help() · Web globals"]
             CDP["Native Browser-Root CDP Engine<br/>Single shared WS · Zero-race open<br/>AX Diff · Network · CSS · Tracing.start"]
             GOV["Governance & Audit<br/>SQLite WAL + FTS5 · /ui Studio<br/>Auto tab cleanup · Read-only grants"]
@@ -80,7 +82,7 @@ flowchart TB
             VM --> CDP
             VM -. telemetry .-> GOV
         end
-        Ext["Slim Extension (~790L TS · Zero debugger)<br/>1. Web Bridge (:9315 zero-secret page calls)<br/>2. Owner L Approval Panel<br/>3. Native Tab Groups"]
+        Ext["Slim Extension (~800L TS · Zero debugger)<br/>1. Web Bridge (:9315 zero-secret page calls)<br/>2. Owner L Approval Panel<br/>3. Native Tab Groups"]
         Daemon <-->|":9315 loopback WS+HTTP"| Ext
     end
 
@@ -99,14 +101,16 @@ flowchart TB
 
 ---
 
-## The 4 Orthogonal Primitives
+## Core Primitives and Additional Tools
 
 | Primitive | Purpose |
 | --- | --- |
-| **`run(title, code, done_title?, yield_ms?, max_output_bytes?)`** | Execute async JavaScript in this session's persistent VM with full concurrent access to `proc`, `fs`, `browser`, `desktop`, `img`, `caps`, `emitImage`, `print`, `sleep`, `help()`, and Web globals (`URL`, `URLSearchParams`, `atob`, `btoa`, `setTimeout`, embedded-`tzdata` `Intl.DateTimeFormat` & `Date.toLocale*String`). Top-level `let`/`const`/`var`/`function`/`class` persist across turns; bare final expressions auto-return in `cell.value`. |
+| **`run(title, code, done_title?, yield_ms?, max_output_bytes?, session_id?, files?)`** | Execute async JavaScript in this session's persistent VM with full concurrent access to `proc`, `fs`, `browser`, `desktop`, `img`, `caps`, `emitImage`, `print`, `sleep`, `help()`, and Web globals (`URL`, `URLSearchParams`, `atob`, `btoa`, `setTimeout`, embedded-`tzdata` `Intl.DateTimeFormat` & `Date.toLocale*String`). Top-level `let`/`const`/`var`/`function`/`class` persist across turns; bare final expressions auto-return in `cell.value`. |
 | **`wait(cell_id, yield_ms?, terminate?)`** | Collect incremental output/images or cancel any long-running cell cleanly. |
 | **`session(action='start'\|'update'\|'done', ...)`** | Optional for single-shot read-only queries (call `run` directly). For multi-step or browser tasks, opens a named thread in `/ui` and automatically reclaims temporary browser tabs on `done` (unless marked via `tab.markHandoff()`). |
-| **`capability_propose(name, definition, script)`** | Distill a repeatable website workflow explored via `run` into a deterministic Web MCP tool proposal for owner review in the extension's `L` panel. |
+| **`capability_propose(name, definition, script)`** | Only exposed when the capability catalog is enabled. Distill a repeatable website workflow explored via `run` into a deterministic Web MCP tool proposal for owner review in the extension's `L` panel. |
+
+This branch also adds the coding tools listed above.
 
 ### One Turn, Multi-Domain Concurrency
 
@@ -153,7 +157,7 @@ All SDK options use strict `snake_case` with `DisallowUnknownFields` — mismatc
   - `fs.search(path, query, { regex?, case_sensitive?, include_hidden?, max_results? }?)`
 - **`browser` & `TabHandle`** — Native browser-level CDP (auto-discovers Edge/Chrome `DevToolsActivePort`):
   - `browser.status()` · `browser.connect(browser_id?)` · `browser.tabs(browser_id? | { browser_id?, include_workers? }?)`
-  - `browser.open(url, { browser_id?, active?, session_name? }?)` (creates `about:blank` → attaches & enables domains → `Page.navigate` → awaits load)
+  - `browser.open(url, { browser_id?, active?, control_id?, session_name?, group? }?)` (creates `about:blank` → attaches & enables domains → `Page.navigate` → awaits load)
   - `browser.tab(id)` · `browser.cdp(method, params?, browser_id?)` · `browser.cleanup()`
   - `browser.traceStart({ browser_id?, tab_id?, reload?, ignore_cache?, categories? }?)` · `browser.traceStop(file_path?, browser_id?)` (streams lossless raw trace via `IO.read` + reads exact kernel Web Performance API metrics: `ttfb_ms`, `fcp_ms`, `lcp_ms`, `dcl_ms`, `load_ms`, `cls`)
   - `tab.goto(url)` · `reload()` · `back()` · `forward()` · `close()` · `markHandoff()`
@@ -262,7 +266,7 @@ See [docs/connections.md](docs/connections.md) for step-by-step OpenAI, Cloudfla
 `lrmcp` turns expensive exploratory browsing into versioned, deterministic site and app protocols:
 
 1. **Explore** any website using `run` (`tab.snapshot`, `tab.network`, `tab.eval`).
-2. **Propose** a reusable typed function via `capability_propose(name, definition, script)`.
+2. **Propose** a reusable typed function via `capability_propose(name, definition, script)` when the capability catalog is enabled.
 3. **Approve** the exact JavaScript in the browser extension's **`L` panel** — it persists under `capabilities/<site>/` (Web MCP) or `capabilities/<app>/` (App MCP), hot-reloads immediately, executes over native CDP with strict origin & JSON-Schema verification, and can be consumed both by MCP clients (`caps.call(...)` or direct tool call) and by owner-authorized web pages via the zero-secret **Web Bridge** (`:9315`).
 
 ---
@@ -301,7 +305,7 @@ Push-Location browser-extension
 npm ci && npm run build && npm test
 Pop-Location
 
-# 2. (Windows, optional if native worker unchanged) Build embedded Rust UIA worker
+# 2. (Windows) Build embedded Rust UIA worker — required on a fresh clone and after native/ changes
 ./scripts/build-native.ps1
 
 # 3. Test & build single portable binary
