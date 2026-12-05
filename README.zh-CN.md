@@ -4,8 +4,14 @@
 
 **一枚单文件常驻守护进程，让本地与云端 MCP 客户端通过 4 个正交原语和有状态并发 JS 编排引擎，统一掌控你的本机进程、原子文件、完整 Chrome DevTools（原生根级 CDP + 进程级 `Tracing.start`）与 Windows 原生桌面。**
 
-[![Release](https://img.shields.io/github/v/release/hicancan/local-runtime-mcp?style=flat-square)](https://github.com/hicancan/local-runtime-mcp/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/hicancan/local-runtime-mcp/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/hicancan/local-runtime-mcp/actions/workflows/ci.yml)
+> **公开分支。** 这是 [ChasePassion](https://github.com/ChasePassion) 维护的
+> [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp) 公开分支。
+> 保留上游运行时，并新增 ZCode 风格的 coding 工具
+> （`Read`、`Write`、`Edit`、`ApplyPatch`、`Bash`、`TaskOutput`、`TaskStop`、`Glob`、`Grep`、`Skill`），
+> 以及代理的 Figma、MinerU 工具。上游仍是参考实现。
+
+[![Repository](https://img.shields.io/badge/repo-ChasePassion%2Flocal--runtime--mcp-blue?style=flat-square)](https://github.com/ChasePassion/local-runtime-mcp)
+[![Upstream](https://img.shields.io/badge/upstream-hicancan%2Flocal--runtime--mcp-555?style=flat-square)](https://github.com/hicancan/local-runtime-mcp)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Rust](https://img.shields.io/badge/Rust-Windows%20UIA-DEA584?style=flat-square&logo=rust&logoColor=black)](native/computer-windows)
@@ -13,7 +19,7 @@
 
 [English](README.md) · **简体中文**
 
-[为什么选 `lrmcp`](#为什么选-lrmcp) · [大一统架构](#大一统架构) · [4 个正交原语](#4-个正交原语) · [快速上手](#快速上手) · [远程隧道与 OAuth](#远程隧道与-oauth) · [Web & App MCP 沉淀](#web-mcp--app-mcp-正向沉淀) · [活动台与审计](#活动台与审计) · [安全与许可](#安全隐私与许可)
+[为什么选 `lrmcp`](#为什么选-lrmcp) · [Coding 工具](#本分支新增的-coding-工具) · [大一统架构](#大一统架构) · [4 个正交原语](#4-个正交原语) · [快速上手](#快速上手) · [远程隧道与 OAuth](#远程隧道与-oauth) · [Web & App MCP 沉淀](#web-mcp--app-mcp-正向沉淀) · [活动台与审计](#活动台与审计) · [安全与许可](#安全隐私与许可)
 
 </div>
 
@@ -27,12 +33,37 @@
 
 | 维度 | 传统扁平 MCP / `chrome-devtools-mcp` | `lrmcp`（v18） |
 | --- | --- | --- |
-| **工具门面** | 25–40 个零散工具，Schema 臃肿、单步串行往返 | **4 个正交原语**（`run`、`wait`、`session`、`capability_propose`）+ 主人审批的站点/软件协议 |
+| **工具门面** | 25–40 个零散工具，Schema 臃肿、单步串行往返 | **4 个正交原语**（`run`、`wait`、`session`、`capability_propose`）+ **本分支新增的 ZCode 风格 coding 工具**（见 [Coding 工具](#本分支新增的-coding-工具)）+ 主人审批的站点/软件协议 |
 | **并发与状态** | 每步来回刷大模型，中间数据撑爆上下文 | **按会话常驻的并发 JS 引擎**（`Promise.allSettled`、AST 跨轮持久化、裸表达式回显）——内存内过滤，只吐精炼结果 |
 | **浏览器与 DevTools** | 每端独立 `npx`/Node 进程，换端反复弹窗；扩展 `chrome.debugger` 弹横幅冲突 | **全机唯一浏览器根级 CDP 长连接**（`DevToolsActivePort`）：点一次允许，全端共享免打扰。完整 DevTools + **进程级 `Tracing.start`** + 内核 Performance API + **AX 增量 Diff（体积 -77.8%）** |
 | **配套浏览器扩展** | 沉重的 `debugger` 调度器 | **瘦身零 `debugger` 扩展（~790 行 TS）**，仅管 Web Bridge 网页互联、主人 `L` 审批面板与原生 `tabGroups` |
 | **跨域协同与云端** | 仅限本地浏览器，各工具割裂 | 原生 `proc`（pipe/PTY）、SHA-256 原子 `fs`、`img`、Rust Windows WGC/UIA 桌面控制，外加热插拔 **OpenAI & Cloudflare 隧道** |
 | **治理与隐私** | 无跨端任务审计、常留僵尸标签页 | 嵌入式 **SQLite WAL + FTS5 审计**、本机 `/ui` 活动台、`session(done)` 自动回收临时页、**零外部遥测** |
+
+---
+
+## 本分支新增的 Coding 工具
+
+本分支在原有 `run` / `wait` / `session` 原语之外，新增一层 ZCode 风格的扁平 coding 工具。远端客户端可以直接调用这些工具，不必为每个文件操作写 JavaScript。
+
+| 工具 | 用途 | 限制 |
+| --- | --- | --- |
+| `Read` | 带行号读取文件 | 每次 2,000 行；输出上限 1 MiB；支持 `offset` / `limit` 分页 |
+| `Write` | 新建或整体覆盖文件 | 已存在文件必须先读；文件上限 8 MiB |
+| `Edit` | 精确字符串替换 | 默认必须唯一匹配，`replace_all` 可全部替换；必须先读 |
+| `ApplyPatch` | 结构化 `*** Begin Patch` 补丁 | 文件上限 8 MiB；保留原文本编码 |
+| `Bash` | 执行 shell 命令 | 本地默认 120 秒，远端默认 15 秒；最大 600 秒；前台超时自动转后台 |
+| `TaskOutput` | 读取或等待后台任务 | 默认阻塞 30 秒；返回完整输出文件路径 |
+| `TaskStop` | 终止后台任务 | — |
+| `Glob` | 按模式查找文件 | 最多 100 条 |
+| `Grep` | ripgrep 内容搜索 | 默认 250 行；支持 `offset` / `head_limit` |
+| `Skill` | 从本地 skills 目录加载技能 | 内容上限 100 KB |
+
+`Bash` 成功输出超过 30 KB 时，会写入 artifact 文件并返回路径，同时给出 2 KB 预览；失败输出超过约 11K 字符时，保留首尾各 5,000 字符，并附上完整输出路径。
+
+本地 ZCode MCP 配置中定义的上游服务器，也会以 `mcp__<server>__<tool>` 的形式暴露（例如 `mcp__figma__get_figma_data`、`mcp__mineru__parse_documents`）。
+
+`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等完整 SDK 操作。
 
 ---
 
@@ -152,7 +183,7 @@ const [snap, css, reqs] = await Promise.all([
 
 ### 1. 下载与初始化
 
-从 [Releases](https://github.com/hicancan/local-runtime-mcp/releases/latest) 下载对应平台压缩包（或[从源码构建](#安装与构建)），解压到独立便携目录：
+本分支暂时没有打包好的 Release。[从源码构建](#安装与构建) 到独立便携目录：
 
 ```powershell
 # 1. 初始化本机面（127.0.0.1:9317），让所有客户端共享同一常驻守护进程
@@ -300,3 +331,9 @@ go build -trimpath -ldflags="-s -w" -o lrmcp.exe ./cmd/lrmcp
 - **零遥测、零静默上报**——除你主动插上的隧道之外，一切数据留在本地。
 - 详见 [SECURITY.md](SECURITY.md)、[PRIVACY.md](PRIVACY.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
 - 遵循 [GNU AGPL v3.0 only](LICENSE) 开源许可。
+
+## 分支与上游
+
+- 本分支：[ChasePassion/local-runtime-mcp](https://github.com/ChasePassion/local-runtime-mcp)
+- 上游：[hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)
+- 许可：GNU AGPL v3.0 only，保留上游版权声明与署名。

@@ -4,8 +4,14 @@
 
 **One single-binary daemon for local & cloud MCP clients — stateful concurrent JS orchestration, native browser-level Chrome DevTools (CDP + `Tracing.start`), atomic OS control, and Windows UI Automation through 4 orthogonal primitives.**
 
-[![Release](https://img.shields.io/github/v/release/hicancan/local-runtime-mcp?style=flat-square)](https://github.com/hicancan/local-runtime-mcp/releases/latest)
-[![CI](https://img.shields.io/github/actions/workflow/status/hicancan/local-runtime-mcp/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/hicancan/local-runtime-mcp/actions/workflows/ci.yml)
+> **Public branch.** This is [ChasePassion's](https://github.com/ChasePassion) public branch of
+> [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp).
+> It keeps the upstream runtime and adds ZCode-style coding tools
+> (`Read`, `Write`, `Edit`, `ApplyPatch`, `Bash`, `TaskOutput`, `TaskStop`, `Glob`, `Grep`, `Skill`)
+> plus proxied Figma and MinerU tools. Upstream remains the reference implementation.
+
+[![Repository](https://img.shields.io/badge/repo-ChasePassion%2Flocal--runtime--mcp-blue?style=flat-square)](https://github.com/ChasePassion/local-runtime-mcp)
+[![Upstream](https://img.shields.io/badge/upstream-hicancan%2Flocal--runtime--mcp-555?style=flat-square)](https://github.com/hicancan/local-runtime-mcp)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
 [![Rust](https://img.shields.io/badge/Rust-Windows%20UIA-DEA584?style=flat-square&logo=rust&logoColor=black)](native/computer-windows)
@@ -13,7 +19,7 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Why `lrmcp`](#why-lrmcp) · [Architecture](#architecture) · [4 Primitives](#the-4-orthogonal-primitives) · [Quick Start](#quick-start) · [Remote Tunnels](#remote-tunnels--oauth) · [Web & App MCP](#web-mcp--app-mcp-compilation) · [Activity Studio](#activity-studio--audit) · [Security](#security-privacy-and-license)
+[Why `lrmcp`](#why-lrmcp) · [Coding Tools](#coding-tools-in-this-branch) · [Architecture](#architecture) · [4 Primitives](#the-4-orthogonal-primitives) · [Quick Start](#quick-start) · [Remote Tunnels](#remote-tunnels--oauth) · [Web & App MCP](#web-mcp--app-mcp-compilation) · [Activity Studio](#activity-studio--audit) · [Security](#security-privacy-and-license)
 
 </div>
 
@@ -27,12 +33,37 @@ Most MCP setups scatter 30+ flat single-step tools across separate per-IDE Node/
 
 | Capability | Traditional Flat MCP / `chrome-devtools-mcp` | `lrmcp` (v18) |
 | --- | --- | --- |
-| **Tool surface** | 25–40 flat tools; large schemas & serial round-trips | **4 orthogonal primitives** (`run`, `wait`, `session`, `capability_propose`) + owner-approved site/app protocols |
+| **Tool surface** | 25–40 flat tools; large schemas & serial round-trips | **4 orthogonal primitives** (`run`, `wait`, `session`, `capability_propose`) + **ZCode-style coding tools in this branch** (see [Coding Tools](#coding-tools-in-this-branch)) + owner-approved site/app protocols |
 | **Concurrency & state** | 1 step per turn; intermediate data bloats LLM context | **Persistent per-session JS VM** (`Promise.allSettled`, AST top-level persistence, REPL auto-return) — filter in memory, return only answers |
 | **Browser & DevTools** | Per-client `npx`/Node subprocess; re-prompts on reconnect; extension `chrome.debugger` banner conflicts | **One shared browser-root CDP WebSocket** (`DevToolsActivePort`): approve once, share across every local & cloud client. Full DevTools + **browser-process `Tracing.start`** + Web Performance API + **-77.8% AX incremental diff** |
 | **Companion extension** | Heavy debugger scheduler | **Slim zero-`debugger` extension (~790L TS)** strictly for Web Bridge, owner `L` approval panel, and native `tabGroups` |
 | **OS + Desktop + Cloud** | Browser-only, local stdio only | Native `proc` (pipe/PTY), SHA-256 atomic `fs`, `img`, Rust Windows WGC + UIA `desktop`, plus hot-plug **OpenAI & Cloudflare Tunnels** |
 | **Governance & telemetry** | No cross-client audit; orphan browser tabs | Embedded **SQLite WAL + FTS5 audit**, local `/ui` Activity Studio, `session(done)` auto-closes temp tabs, **zero external telemetry** |
+
+---
+
+## Coding Tools in This Branch
+
+This branch adds a ZCode-style flat tool layer next to the existing `run` / `wait` / `session` primitives. Remote clients can call these tools directly instead of writing JavaScript for every file operation.
+
+| Tool | Purpose | Limits |
+| --- | --- | --- |
+| `Read` | Read a file with line numbers | 2,000 lines per call; 1 MiB output; `offset` / `limit` paging |
+| `Write` | Create or replace a file | Existing files must be read first; 8 MiB file limit |
+| `Edit` | Exact string replacement | Must match exactly and uniquely unless `replace_all` is set; read first |
+| `ApplyPatch` | Structured `*** Begin Patch` hunks | 8 MiB file limit; preserves the original text encoding |
+| `Bash` | Run a shell command | 120 s default locally; 15 s default on remote wires; 600 s max; foreground timeout moves the command to the background |
+| `TaskOutput` | Read or wait for a background task | 30 s default block; full output file path is returned |
+| `TaskStop` | Terminate a background task | — |
+| `Glob` | Find files by pattern | Up to 100 results |
+| `Grep` | Ripgrep content search | 250 lines by default; `offset` / `head_limit` |
+| `Skill` | Load a skill from the local skills directory | 100 KB content limit |
+
+`Bash` writes successful output above 30 KB to an artifact file and returns the path, with a 2 KB preview. When a failed command produces more than about 11K characters, the result keeps the first 5,000 and last 5,000 characters and appends the full output path.
+
+When the local ZCode MCP configuration defines upstream servers, their tools are exposed as `mcp__<server>__<tool>` (for example `mcp__figma__get_figma_data` and `mcp__mineru__parse_documents`).
+
+The `run` primitive remains available with its full SDK for browser, desktop, process, filesystem, and image work.
 
 ---
 
@@ -152,7 +183,7 @@ All SDK options use strict `snake_case` with `DisallowUnknownFields` — mismatc
 
 ### 1. Install & Initialize
 
-Download the release archive from [Releases](https://github.com/hicancan/local-runtime-mcp/releases/latest) (or [build from source](#build-and-test)) into its own portable folder:
+This branch has no packaged release yet. [Build from source](#build-and-test) into its own portable folder:
 
 ```powershell
 # 1. Initialize local plane (127.0.0.1:9317) so all clients share one detached daemon
@@ -300,3 +331,9 @@ go build -trimpath -ldflags="-s -w" -o lrmcp.exe ./cmd/lrmcp
 - **Zero telemetry or phone-home** — everything stays on your machine unless you explicitly plug in a tunnel.
 - See [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 - Licensed under [GNU AGPL v3.0 only](LICENSE).
+
+## Branch and Upstream
+
+- This branch: [ChasePassion/local-runtime-mcp](https://github.com/ChasePassion/local-runtime-mcp)
+- Upstream: [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)
+- License: GNU AGPL v3.0 only. Upstream copyright notices and attribution are retained.
