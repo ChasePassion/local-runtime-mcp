@@ -7,8 +7,8 @@
 > **公开分支。** 这是 [ChasePassion](https://github.com/ChasePassion) 维护的
 > [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp) 公开分支。
 > 保留上游运行时，并新增 ZCode 风格的 coding 工具
-> （`Read`、`Write`、`Edit`、`ApplyPatch`、`Bash`、`TaskOutput`、`TaskStop`、`Glob`、`Grep`、`Skill`），
-> 以及代理的 Figma、MinerU 工具。上游仍是参考实现。
+> （`Read`、`Write`、`Edit`、`ApplyPatch`、`Bash`、`TaskOutput`、`TaskStop`、`Glob`、`Grep`、`Skill`）。
+> 上游仍是参考实现。
 
 [![Repository](https://img.shields.io/badge/repo-ChasePassion%2Flocal--runtime--mcp-blue?style=flat-square)](https://github.com/ChasePassion/local-runtime-mcp)
 [![Upstream](https://img.shields.io/badge/upstream-hicancan%2Flocal--runtime--mcp-555?style=flat-square)](https://github.com/hicancan/local-runtime-mcp)
@@ -53,7 +53,7 @@
 
 这些工具是对现有文件与进程服务的薄封装；具体限制和超时以各工具描述为准。
 
-`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等操作。本地 ZCode MCP 配置中定义的上游服务器，也会以 `mcp__<server>__<tool>` 的形式暴露（例如 Figma、MinerU）。
+`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等操作。
 
 ---
 

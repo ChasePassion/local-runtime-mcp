@@ -7,8 +7,8 @@
 > **Public branch.** This is [ChasePassion's](https://github.com/ChasePassion) public branch of
 > [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp).
 > It keeps the upstream runtime and adds ZCode-style coding tools
-> (`Read`, `Write`, `Edit`, `ApplyPatch`, `Bash`, `TaskOutput`, `TaskStop`, `Glob`, `Grep`, `Skill`)
-> plus proxied Figma and MinerU tools. Upstream remains the reference implementation.
+> (`Read`, `Write`, `Edit`, `ApplyPatch`, `Bash`, `TaskOutput`, `TaskStop`, `Glob`, `Grep`, `Skill`).
+> Upstream remains the reference implementation.
 
 [![Repository](https://img.shields.io/badge/repo-ChasePassion%2Flocal--runtime--mcp-blue?style=flat-square)](https://github.com/ChasePassion/local-runtime-mcp)
 [![Upstream](https://img.shields.io/badge/upstream-hicancan%2Flocal--runtime--mcp-555?style=flat-square)](https://github.com/hicancan/local-runtime-mcp)
@@ -53,7 +53,7 @@ This branch adds a ZCode-style coding layer alongside the `run` / `wait` / `sess
 
 These tools are thin wrappers around the existing filesystem and process services. Exact limits and timeouts are documented in each tool's description.
 
-The `run` primitive remains available for browser, desktop, process, filesystem, and image work. When the local ZCode MCP configuration defines upstream servers, their tools are exposed as `mcp__<server>__<tool>` (for example Figma and MinerU).
+The `run` primitive remains available for browser, desktop, process, filesystem, and image work.
 
 ---
 
