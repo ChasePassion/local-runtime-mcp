@@ -1,0 +1,169 @@
+package jsrt
+
+import "strings"
+
+const helpIndex = `Local Runtime MCP (lrmcp) JS SDK — call help("<topic>") for details.
+Topics: proc, fs, browser, tab, locator, desktop, img, files, caps, utils
+
+Quick reference:
+- proc:    proc.run(program, args?, opts?) | proc.run({ cmd, shell?, cwd?, env?, stdin?, timeout_seconds?, max_output_tokens?, yield_time_ms?, io_mode? }) | proc.continue(opts) | proc.kill(session_id)
+- fs:      fs.list(path, opts?) | fs.stat(path, opts?) | fs.read(path, { start_line?, end_line?, line_count?, max_bytes?, with_sha256? }) | fs.write(path, content, opts?) | fs.patch(path, hunks, expected_sha256) | fs.search(path, query, opts?)
+- browser: browser.status() | browser.connect(browser_id?) | browser.tabs(browser_idOrOpts?) | browser.open(url, opts?) | browser.tab(id) | browser.cdp(method, params?, browser_id?) | browser.traceStart(opts?) | browser.traceStop(file_path?, browser_id?) | browser.cleanup()
+- tab:     tab.goto(url) | reload() | back() | forward() | close() | markHandoff() | snapshot(opts?) | screenshot(opts?) | eval(jsOrFn, ...args) | cdp(method, params?) | getByRole/getByText/getByLabel/getByPlaceholder/locator | click/fill/press/scroll/handleDialog | network(filter?) | networkBody(req_id) | console(filter?) | emulate(opts) | css(selectorOrLoc) | heapSnapshot(file_path?) | logpoint(url, line, expr, col?) | screencastStart(opts?) | screencastStop()
+- desktop: desktop.targets(opts?) | desktop.state(opts?) | desktop.wait(opts) | desktop.action(act) | desktop.control(kindOrOpts, opts?)
+- img:     img.read(path, opts?) | emitImage(imgOrShotOrPath, label?)
+- files:   inputFiles (array of host-transferred files staged locally) | inputFile (inputFiles[0] or null)
+- caps:    caps.list() | caps.call(name, args?, browser_id?, tab_id?)
+- utils:   print(...args) | write(...args) | console.log(...) | sleep(ms) | help(topic?)
+
+Tips:
+- Top-level let/const/var/function/async function persist across turns in this session.
+- A bare final expression (e.g. await browser.status()) is auto-returned in cell.value.
+- Parallelize independent calls with await Promise.allSettled([...]).`
+
+var helpTopics = map[string]string{
+	"proc": `proc SDK (all methods return Promises):
+- proc.run(program, args?, opts?)
+    program: string (executable path or name, e.g. "git" or "D:\\Dev\\local-runtime-mcp\\lrmcp.exe")
+    args?:   string[]
+    opts?:   { cwd?, directory?, env?, environment?, stdin?, keep_stdin_open?, timeout_seconds?, max_output_bytes?, max_output_tokens?, yield_time_ms?, io_mode?: "pipe"|"pty", columns?, rows? }
+- proc.run({ cmd, shell?, cwd?, env?, stdin?, keep_stdin_open?, timeout_seconds?, max_output_bytes?, max_output_tokens?, yield_time_ms?, io_mode?, columns?, rows? })
+    cmd:     string (shell command line)
+    shell?:  "pwsh" | "powershell" | "cmd" | "bash" | "sh" (default: pwsh on Windows, bash elsewhere)
+  Returns: { session_id?, program, args, directory, exit_code, running, timed_out, duration_ms, stdout, stderr, stdout_truncated, stderr_truncated, output_cursor: { stdout, stderr } }
+- proc.continue({ session_id, output_cursor?, stdin?, close_stdin?, terminate?, yield_time_ms?, columns?, rows? })
+- proc.kill(session_id)
+
+Example:
+  const [v, t] = await Promise.all([proc.run("git", ["status", "-sb"]), proc.run({ cmd: "Get-Date" })]);`,
+
+	"fs": `fs SDK (all methods return Promises; options use strict snake_case):
+- fs.list(path, { max_depth?, include_hidden?, max_entries? }?)
+  Returns: { entries: [{ path, type: "file"|"directory", size?, modified_at }], truncated, skipped }
+- fs.stat(path, { with_sha256? }? | bool?)
+  Returns: { path, type, size, modified_at, mime_type?, symlink_target?, sha256? }
+- fs.read(path, { start_line?, end_line?, line_count?, max_bytes?, with_sha256? }?)
+  Note: 1-based inclusive line numbers; pass end_line OR line_count (not both).
+  Returns: { path, content, size, start_line, end_line, next_line?, truncated, sha256? }
+- fs.write(path, content, { mode?: "create"|"replace", expected_sha256?, create_parents? }?)
+  Returns: { path, bytes, created, sha256 }
+- fs.patch(path, hunks, expected_sha256)
+    hunks: [{ before?, old, new, after? }]
+  Returns: { path, bytes, hunks, sha256 }
+- fs.search(path, query, { regex?, case_sensitive?, include_hidden?, max_results? }?)
+  Returns: { matches: [{ path, line, column, text }], truncated, skipped }
+
+Example:
+  const cfg = await fs.read("D:\\Dev\\local-runtime-mcp\\config.example.yaml", { start_line: 1, end_line: 25 });`,
+
+	"browser": `browser SDK (native browser-level CDP; all methods except browser.tab return Promises):
+- browser.status()
+  Returns: { configured, connected, address, extension_connected, instances: [{ browser_id, label, browser, state, cdp_url, connected, extension_version, last_seen }] }
+- browser.connect(browser_id?)
+  Connects to Edge/Chrome DevToolsActivePort (browser_id e.g. "edge" or "chrome").
+- browser.tabs(browser_id? | { browser_id?, include_workers? }?)
+  Returns: TabHandle[] (each has .id, .target_id, .browser_id, .type, .title, .url, .active, .handed_off + tab methods)
+- browser.open(url, { browser_id?, active?, control_id?, session_name?, group? }?)
+  Returns: TabHandle (temporary tab auto-reclaimed on session(done) unless tab.markHandoff() is called)
+- browser.tab(tab_id) -> synchronous TabHandle wrapper for a known tab ID
+- browser.cdp(method, params?, browser_id?) -> raw browser-root CDP command
+- browser.traceStart({ browser_id?, tab_id?, reload?, ignore_cache?, categories? }?) -> browser-process-level Tracing.start
+- browser.traceStop(file_path? | { file_path?, browser_id? }?, browser_id?) -> { file_path, bytes, duration_ms, event_count, long_task_count, max_task_ms, ttfb_ms, fcp_ms, lcp_ms, dcl_ms, load_ms, cls, data_loss_occurred, metrics_source, top_categories }
+- browser.cleanup() -> closes all non-handed-off tabs opened in this session`,
+
+	"tab": `TabHandle methods (returned by browser.tabs() / browser.open() / browser.tab(id)):
+Properties: id, target_id, browser_id, type, title, url, active, handed_off
+Navigation & lifecycle:
+- tab.goto(url) | tab.reload() | tab.back() | tab.forward() | tab.close()
+- tab.markHandoff() (sync; keeps tab open for the user after session(done))
+Inspection & scripting:
+- tab.snapshot({ diff?: true, max_elements?: 500, max_text?: 50000 }?) -> incremental AX tree + refs
+- tab.screenshot({ full_page?, clip_x?, clip_y?, clip_width?, clip_height? }?) -> pass result to emitImage(shot, label)
+- tab.eval(scriptOrFn, ...args) -> evaluates JS string or (fn, ...args) in page context (args are serialized across the VM boundary, e.g. tab.eval((id) => fetch('/api/' + id), id))
+- tab.cdp(method, params?) -> raw page-target CDP command
+Locators (sync handle -> async actions with auto-wait):
+- tab.locator(css | { role?, name?, exact?, text?, label?, placeholder?, css?, ref?, nth?, timeout_ms? })
+- tab.getByRole(role, name? | { name?, exact?, nth?, timeout_ms? }?)
+- tab.getByText(text, { exact?, nth?, timeout_ms? }?)
+- tab.getByLabel(label, { exact?, nth?, timeout_ms? }?)
+- tab.getByPlaceholder(placeholder, { exact?, nth?, timeout_ms? }?)
+Direct actions:
+- tab.click(ref | actionOpts) | tab.fill(ref, text) | tab.press(key, ref?) | tab.scroll(dx, dy) | tab.handleDialog(accept?, prompt_text?) | tab.action(actionOpts)
+DevTools:
+- tab.network({ resource_types?, url_contains?, include_preserved?, failed_only?, limit? }?)
+- tab.networkBody(request_id) -> { request_id, body, base64_encoded? }
+- tab.console({ levels?, limit? }?)
+- tab.emulate({ width?, height?, device_scale_factor?, mobile?, touch?, landscape?, clear_viewport?, cpu_throttling_rate?, network_preset?, color_scheme?, reduced_motion?, forced_colors?, user_agent?, geolocation?, extra_headers? })
+- tab.css(cssSelector | locatorObj) -> { selector, inline, matched, computed }
+- tab.heapSnapshot(file_path?) | tab.logpoint(url, line1Based, expr, col0Based?) | tab.screencastStart({ max_width?, max_height?, quality? }?) | tab.screencastStop()`,
+
+	"locator": `LocatorHandle methods (returned by tab.locator / getByRole / getByText / getByLabel / getByPlaceholder):
+- loc.click() | loc.doubleClick() | loc.hover()
+- loc.fill(text) | loc.type(text) | loc.press(key) | loc.select(option) | loc.check(checked?)
+- loc.uploadFiles(pathsArray)
+- loc.waitFor({ timeout_ms? }?)
+- loc.nth(index) -> returns narrowed LocatorHandle`,
+
+	"desktop": `desktop SDK (native Windows Rust WGC + UI Automation):
+- desktop.targets({ pid?, title?, process? }?) -> { displays, windows: [{ target_id, pid, process, title, bounds, state, active }] }
+- desktop.state({ control_id?, target_id?, display_id?, region?, image?, cursor?, elements?: "all"|"interactive"|"none", name?, role?, automation_id?, max_elements?, offset?, max_width?, max_height? }?) -> pass to emitImage()
+- desktop.wait({ target_id, name?, automation_id?, role?, until?: "present"|"absent", timeout_ms?, image? })
+- desktop.action({ kind, control_id?, target_id?, state_id?, ref_id?, x?, y?, to_x?, to_y?, duration_ms?, button?, text?, key?, scroll_x?, scroll_y?, bounds?, show? })
+  Semantic kinds (no control_id): invoke, toggle, select, expand, collapse, set_value, scroll_into_view, scroll_by, place
+  Physical kinds (require control_id + state_id): click, double_click, move, drag, type_text, press_key, scroll (activate needs control_id + target_id)
+- desktop.control("status" | "acquire" | "release", { control_id?, label? }?)`,
+
+	"img": `img & emitImage:
+- img.read(path, { max_bytes?, max_pixels?, crop_x?, crop_y?, crop_width?, crop_height?, max_width?, max_height? }?)
+- emitImage(imgOrShotOrPath, label?) -> attaches native MCP ImageContent (returns { emitted: bool, ... })`,
+
+	"files": `Inbound files (chat host -> local machine via run.files / _meta["openai/fileParams"]):
+- Pass user-uploaded or generated attachments in the optional run(files: [...]) parameter.
+- lrmcp automatically downloads and stages them locally before executing your JS cell.
+- Inside JS, read globals:
+  - inputFiles: Array<{ file_id, name, path, mime_type, size, sha256 }> (always an array; [] if none)
+  - inputFile:  inputFiles[0] || null
+- Example:
+  await proc.run("pwsh", ["-NoProfile", "-Command", "Copy-Item -LiteralPath '" + inputFile.path + "' -Destination 'D:\\Downloads\\saved.png'"]);
+  const im = await img.read(inputFile.path); emitImage(im, "echo");`,
+
+	"caps": `caps SDK (owner-approved site/app capabilities):
+- caps.list() -> Promise<CapabilityDefinition[]>
+- caps.call(name, args?, browser_id?, tab_id?) -> Promise<any> (browser_id & tab_id required for webpage capabilities)`,
+
+	"utils": `Built-in helpers & Web globals:
+- print(...args) / console.log(...args) -> appends line to cell.output
+- write(...args) -> appends raw text without trailing newline
+- sleep(ms) -> Promise<true> (capped at 300000ms)
+- setTimeout(fn, ms, ...args) / clearTimeout(id)
+- URL / URLSearchParams / atob(b64) / btoa(str)
+- Intl.DateTimeFormat & Date.prototype.toLocale{,Date,Time}String (embedded IANA tzdata; valid timeZone honored, invalid timeZone throws RangeError)
+- help(topic?) -> returns SDK documentation string`,
+}
+
+func lookupHelp(topic string) string {
+	t := strings.ToLower(strings.TrimSpace(topic))
+	if t == "" {
+		return helpIndex
+	}
+	if doc, ok := helpTopics[t]; ok {
+		return doc
+	}
+	// Map sub-topics like "fs.read", "proc.run", "browser.open", "tab.snapshot"
+	if dot := strings.IndexByte(t, '.'); dot > 0 {
+		prefix := t[:dot]
+		if doc, ok := helpTopics[prefix]; ok {
+			return doc
+		}
+	}
+	if t == "emitimage" || t == "image" {
+		return helpTopics["img"]
+	}
+	if t == "inputfile" || t == "inputfiles" || t == "inbound" || t == "upload" {
+		return helpTopics["files"]
+	}
+	if t == "print" || t == "sleep" || t == "write" || t == "console" || t == "help" {
+		return helpTopics["utils"]
+	}
+	return "Unknown help topic " + topic + ".\n\n" + helpIndex
+}

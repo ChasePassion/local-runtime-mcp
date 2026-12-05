@@ -1,0 +1,462 @@
+package runtimehost
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/hicancan/local-runtime-mcp/internal/audit"
+	"github.com/hicancan/local-runtime-mcp/internal/browser"
+	"github.com/hicancan/local-runtime-mcp/internal/capability"
+	"github.com/hicancan/local-runtime-mcp/internal/computer"
+	"github.com/hicancan/local-runtime-mcp/internal/config"
+	"github.com/hicancan/local-runtime-mcp/internal/filesystem"
+	"github.com/hicancan/local-runtime-mcp/internal/jsrt"
+	"github.com/hicancan/local-runtime-mcp/internal/mcpserver"
+	runtimeprocess "github.com/hicancan/local-runtime-mcp/internal/process"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
+)
+
+// TunnelStatus describes the live state of one hot-pluggable remote wire.
+type TunnelStatus struct {
+	Name                string     `json:"name"`
+	Configured          bool       `json:"configured"`
+	State               string     `json:"state"`
+	Address             string     `json:"address,omitempty"`
+	StartedAt           *time.Time `json:"started_at,omitempty"`
+	ExpiresAt           *time.Time `json:"expires_at,omitempty"`
+	TTLRemainingSeconds int64      `json:"ttl_remaining_seconds,omitempty"`
+	LastError           string     `json:"last_error,omitempty"`
+}
+
+// TunnelController bridges live remote wire control and runtime telemetry into
+// both the 9317 admin plane and the 9315 browser extension owner panel.
+type TunnelController interface {
+	Status() []TunnelStatus
+	Up(name string, ttl time.Duration) ([]TunnelStatus, error)
+	Down(name string) ([]TunnelStatus, error)
+	AttachedClients() int
+}
+
+// CapabilitySummary summarizes the live tool catalog counts.
+type CapabilitySummary struct {
+	PageTools        int `json:"page_tools"`
+	AppTools         int `json:"app_tools"`
+	PendingProposals int `json:"pending_proposals"`
+}
+
+// Host owns the machine-local dependencies shared by every connection plane.
+// Connections only determine how requests reach this one runtime.
+type Host struct {
+	httpServer        *mcpserver.Managed
+	openaiServer      *mcpserver.Managed
+	localServer       *mcpserver.Managed
+	remoteRuntime     *jsrt.Engine
+	localRuntime      *jsrt.Engine
+	audit             *audit.Store
+	bridge            *browser.Bridge
+	controller        computer.Controller
+	processes         *runtimeprocess.Manager
+	registry          *capability.Registry
+	upstreamMCP       *mcpserver.UpstreamMCPHub
+	grants            *grantStore
+	machine           *machineTools
+	localCapabilities http.Handler
+	startedAt         time.Time
+	cancel            context.CancelFunc
+	closeOnce         sync.Once
+	closeErr          error
+}
+
+func Start(ctx context.Context, cfg *config.Config) (*Host, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if cfg == nil {
+		return nil, errors.New("runtime configuration is required")
+	}
+	if err := config.ValidateBrowser(cfg.Browser); err != nil {
+		return nil, err
+	}
+	if err := config.ValidateLocal(cfg.Local, len(cfg.Grants.Clients) > 0); err != nil {
+		return nil, err
+	}
+	if err := validateGrantsAndCredentials(cfg); err != nil {
+		return nil, err
+	}
+	// The Host keeps resource transport alive until its ordered Close.
+	ctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+
+	auditPath := ""
+	if cfg.Path != "" {
+		auditPath = filepath.Join(filepath.Dir(cfg.Path), "lrmcp-audit.db")
+	}
+	auditStore, err := audit.Open(auditPath)
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	bridge, err := browser.Start(ctx, cfg.Browser)
+	if err != nil {
+		cancel()
+		_ = auditStore.Close()
+		return nil, err
+	}
+	// Keep an adjacent unpacked browser-extension directory synchronized with
+	// the live bridge address/token so extracting a release archive over an
+	// existing install never breaks the Edge/Chrome owner panel with a blank
+	// runtime_config.js.
+	if cfg.Path != "" && cfg.Browser.Token != "" {
+		extDir := filepath.Join(filepath.Dir(cfg.Path), "browser-extension")
+		if _, statErr := os.Stat(filepath.Join(extDir, "manifest.json")); statErr == nil {
+			listen := cfg.Browser.Listen
+			if listen == "" {
+				listen = config.DefaultBrowser
+			}
+			_ = browser.ConfigureExtension(extDir, listen, cfg.Browser.Token)
+		}
+	}
+	registry, err := capability.Load(cfg.Capabilities.Directory, bridge)
+	if err != nil {
+		cancel()
+		_ = bridge.Close(context.Background())
+		_ = auditStore.Close()
+		return nil, err
+	}
+	if err := validateCapabilities(cfg, registry); err != nil {
+		cancel()
+		_ = bridge.Close(context.Background())
+		_ = auditStore.Close()
+		return nil, err
+	}
+
+	var localCapabilities http.Handler
+	if len(cfg.Grants.Clients) > 0 {
+		localCapabilities = localCapabilitiesHandler(cfg.Grants.Clients, registry, bridge.Status, auditStore)
+	}
+
+	controller := computer.New(ctx)
+	bridge.SetDesktopGate(controller.BeginDesktopOperation)
+	processes := runtimeprocess.NewManager(ctx)
+	fs := filesystem.New()
+
+	remoteRT := jsrt.NewEngine(ctx, jsrt.Dependencies{
+		Process:      processes,
+		Filesystem:   fs,
+		Browser:      bridge,
+		Computer:     controller,
+		Capabilities: registry,
+		LocalApps:    false,
+	})
+	localRT := jsrt.NewEngine(ctx, jsrt.Dependencies{
+		Process:      processes,
+		Filesystem:   fs,
+		Browser:      bridge,
+		Computer:     controller,
+		Capabilities: registry,
+		LocalApps:    true,
+	})
+
+	inboundDir := ""
+	if cfg.Path != "" {
+		inboundDir = filepath.Join(filepath.Dir(cfg.Path), "lrmcp-inbound")
+	}
+
+	skillsDir := ""
+	var upstreamMCP *mcpserver.UpstreamMCPHub
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		skillsDir = filepath.Join(home, ".agents", "skills")
+		upstreamMCP = mcpserver.LoadZCodeMCPHub(ctx, filepath.Join(home, ".zcode", "cli", "config.json"))
+	}
+
+	baseDeps := mcpserver.Dependencies{
+		Runtime:      remoteRT,
+		Process:      processes,
+		Filesystem:   fs,
+		Browser:      bridge,
+		Computer:     controller,
+		Capabilities: registry,
+		Audit:        auditStore,
+		InboundDir:   inboundDir,
+		SkillsDir:    skillsDir,
+		UpstreamMCP:  upstreamMCP,
+	}
+	httpDeps := baseDeps
+	httpDeps.Wire = "http"
+	httpDeps.LocalApps = false
+	httpDeps.ReadOnly = cfg.Grants.Remote.HTTP.ReadOnly
+	httpDeps.Filter = remoteFilter(cfg.Grants.Remote.HTTP)
+	httpServer := mcpserver.NewManaged(httpDeps)
+
+	openaiDeps := baseDeps
+	openaiDeps.Wire = "openai"
+	openaiDeps.LocalApps = false
+	openaiDeps.ReadOnly = cfg.Grants.Remote.OpenAI.ReadOnly
+	openaiDeps.Filter = remoteFilter(cfg.Grants.Remote.OpenAI)
+	openaiServer := mcpserver.NewManaged(openaiDeps)
+
+	localDeps := baseDeps
+	localDeps.Runtime = localRT
+	localDeps.Wire = "local"
+	localDeps.LocalApps = true
+	localServer := mcpserver.NewManaged(localDeps)
+
+	// Websites the owner lends machine tools to reach them through an unfiltered
+	// in-process MCP session (built-in machine tools only, never LocalApps).
+	// Auditing for websites is recorded cleanly in webHandler with source.Origin.
+	machineDeps := baseDeps
+	machineDeps.Audit = nil
+	machineDeps.SkillsDir = ""
+	machineDeps.UpstreamMCP = nil
+	machineDeps.Wire = "web"
+	machineDeps.LocalApps = false
+	machineServer := mcpserver.New(machineDeps)
+	machine, err := connectMachineTools(ctx, machineServer)
+	cleanupOnErr := func() {
+		cancel()
+		machine.close()
+		if upstreamMCP != nil {
+			upstreamMCP.Close()
+		}
+		remoteRT.Close()
+		localRT.Close()
+		_ = bridge.Close(context.Background())
+		_ = controller.Close()
+		_ = processes.Close()
+		_ = auditStore.Close()
+	}
+	if err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	grants := newGrantStore(cfg.Grants.Web, cfg.Grants.Remote, cfg.Path, registry, machine, controller, auditStore, func(target string, rg config.RemoteGrant) {
+		switch target {
+		case "openai":
+			openaiServer.SetFilter(remoteFilter(rg), rg.ReadOnly)
+		case "http":
+			httpServer.SetFilter(remoteFilter(rg), rg.ReadOnly)
+		}
+	})
+	if err := grants.checkAll(grants.bySite); err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	if err := grants.checkRemote(cfg.Grants.Remote.OpenAI); err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	if err := grants.checkRemote(cfg.Grants.Remote.HTTP); err != nil {
+		cleanupOnErr()
+		return nil, err
+	}
+	for _, rt := range cfg.Grants.Remote.Tokens {
+		if err := grants.checkRemote(config.RemoteGrant{ReadOnly: rt.ReadOnly, Tools: rt.Tools}); err != nil {
+			cleanupOnErr()
+			return nil, err
+		}
+	}
+	bridge.SetWebHandler(webHandler(grants, registry, auditStore))
+	bridge.SetGrantHandler(grants.handle)
+	return &Host{
+		httpServer:        httpServer,
+		openaiServer:      openaiServer,
+		localServer:       localServer,
+		remoteRuntime:     remoteRT,
+		localRuntime:      localRT,
+		audit:             auditStore,
+		bridge:            bridge,
+		controller:        controller,
+		processes:         processes,
+		registry:          registry,
+		upstreamMCP:       upstreamMCP,
+		grants:            grants,
+		machine:           machine,
+		localCapabilities: localCapabilities,
+		startedAt:         time.Now(),
+		cancel:            cancel,
+	}, nil
+}
+
+// Server returns the public HTTP / Cloudflare remote MCP Server (excludes LocalApps).
+func (h *Host) Server() *mcp.Server { return h.httpServer.Server }
+
+// RemoteServer returns the remote-safe MCP Server bound to target ("openai" or "http").
+func (h *Host) RemoteServer(target string) *mcp.Server {
+	if target == "openai" {
+		return h.openaiServer.Server
+	}
+	return h.httpServer.Server
+}
+
+// LocalServer returns the same-host MCP Server (includes LocalApps).
+func (h *Host) LocalServer() *mcp.Server { return h.localServer.Server }
+
+// LocalCapabilitiesHandler serves /capabilities/* only on the dedicated local-only listener.
+func (h *Host) LocalCapabilitiesHandler() http.Handler { return h.localCapabilities }
+
+// Audit returns the embedded SQLite WAL + FTS5 audit store.
+func (h *Host) Audit() *audit.Store { return h.audit }
+
+// SetTunnelController attaches the daemon's dynamic ingress controller so both
+// the local admin API and the browser extension panel share live tunnel state.
+func (h *Host) SetTunnelController(ctrl TunnelController) {
+	if h == nil || h.grants == nil {
+		return
+	}
+	h.grants.setTunnels(ctrl)
+}
+
+// SetUIBootstrap registers a callback that mints a single-use /ui/auth link
+// so the browser extension popup can jump straight into the local Studio UI.
+func (h *Host) SetUIBootstrap(fn func() (string, error)) {
+	if h == nil || h.grants == nil {
+		return
+	}
+	h.grants.setUIBootstrap(fn)
+}
+
+// SetRemoteGrant updates and persists a remote wire's tool grant and live-syncs its MCP server.
+func (h *Host) SetRemoteGrant(target string, grant config.RemoteGrant) (config.RemoteGrants, error) {
+	if err := h.grants.setRemote(target, grant); err != nil {
+		return config.RemoteGrants{}, err
+	}
+	return h.grants.remoteCopy(), nil
+}
+
+// RemoteGrants returns the current remote wire grants.
+func (h *Host) RemoteGrants() config.RemoteGrants { return h.grants.remoteCopy() }
+
+// WebGrants returns all configured website grants.
+func (h *Host) WebGrants() []config.WebGrant { return h.grants.all() }
+
+// Proposals returns pending Web MCP capability proposals awaiting owner decision.
+func (h *Host) Proposals() []capability.Proposal { return h.registry.Proposals() }
+
+// ApproveProposal approves a pending Web MCP capability proposal.
+func (h *Host) ApproveProposal(name string) error {
+	if err := h.registry.Approve(name); err != nil {
+		return err
+	}
+	h.audit.RecordSystem("proposal", "Approved page tool "+name, map[string]any{"name": name, "decision": "approved"})
+	return nil
+}
+
+// RejectProposal rejects a pending Web MCP capability proposal.
+func (h *Host) RejectProposal(name string) error {
+	if err := h.registry.Reject(name); err != nil {
+		return err
+	}
+	h.audit.RecordSystem("proposal", "Rejected page tool "+name, map[string]any{"name": name, "decision": "rejected"})
+	return nil
+}
+
+// KickSession closes any active MCP server session matching sessionID and marks it closed in audit.
+func (h *Host) KickSession(sessionID string) bool {
+	kicked := false
+	if h.localServer != nil && h.localServer.CloseSession(sessionID) {
+		kicked = true
+	}
+	if h.httpServer != nil && h.httpServer.CloseSession(sessionID) {
+		kicked = true
+	}
+	if h.openaiServer != nil && h.openaiServer.CloseSession(sessionID) {
+		kicked = true
+	}
+	h.audit.MarkSessionClosed(sessionID)
+	h.audit.RecordSystem("system", "Closed session "+sessionID, map[string]any{"session_id": sessionID, "disconnected": kicked})
+	return kicked
+}
+
+// BrowserStatus returns the current status of connected browser profiles.
+func (h *Host) BrowserStatus() browser.Status { return h.bridge.Status() }
+
+// DesktopStatus returns the current desktop physical control status.
+func (h *Host) DesktopStatus(ctx context.Context) computer.ControlStatus {
+	status, err := h.controller.Control(ctx, computer.ControlOptions{Kind: "status"})
+	if err != nil {
+		return computer.ControlStatus{Status: "unavailable"}
+	}
+	return status
+}
+
+// StopDesktop revokes active desktop physical control immediately.
+func (h *Host) StopDesktop() {
+	h.controller.LocalStop()
+	h.audit.RecordSystem("system", "Owner revoked desktop physical control", nil)
+}
+
+// CapabilitiesSummary returns counts of loaded Web MCP tools, App MCP tools, and proposals.
+func (h *Host) CapabilitiesSummary() CapabilitySummary {
+	return CapabilitySummary{
+		PageTools:        len(h.registry.List()),
+		AppTools:         len(h.registry.AppDefinitions()),
+		PendingProposals: len(h.registry.Proposals()),
+	}
+}
+
+// StartedAt returns the timestamp when the Host started.
+func (h *Host) StartedAt() time.Time { return h.startedAt }
+
+// ConnectBrowser connects (or reconnects) a discovered Chromium CDP instance.
+func (h *Host) ConnectBrowser(ctx context.Context, browserID string) (browser.InstanceStatus, error) {
+	return h.bridge.Connect(ctx, browserID)
+}
+
+// CleanupLocalSession releases a disconnected local stdio session's VM,
+// temporary browser tabs, and active task mapping cleanly.
+func (h *Host) CleanupLocalSession(sessionID string) {
+	if h != nil && h.localServer != nil {
+		h.localServer.CleanupSession(sessionID)
+	}
+}
+
+func (h *Host) Close(ctx context.Context) error {
+	h.closeOnce.Do(func() {
+		h.cancel()
+		h.machine.close()
+		if h.localServer != nil {
+			h.localServer.Close()
+		}
+		if h.httpServer != nil {
+			h.httpServer.Close()
+		}
+		if h.openaiServer != nil {
+			h.openaiServer.Close()
+		}
+		if h.remoteRuntime != nil {
+			h.remoteRuntime.Close()
+		}
+		if h.localRuntime != nil {
+			h.localRuntime.Close()
+		}
+		if h.upstreamMCP != nil {
+			h.upstreamMCP.Close()
+		}
+		h.closeErr = errors.Join(h.bridge.Close(ctx), h.controller.Close(), h.processes.Close(), h.audit.Close())
+	})
+	return h.closeErr
+}
+
+func remoteFilter(g config.RemoteGrant) mcpserver.ToolFilter {
+	if !g.ReadOnly && len(g.Tools) == 0 {
+		return nil
+	}
+	allowed := make(map[string]bool, len(g.Tools))
+	for _, name := range g.Tools {
+		allowed[name] = true
+	}
+	return func(name string, readOnly, destructive bool) bool {
+		if g.ReadOnly && (!readOnly || destructive) {
+			return false
+		}
+		if len(allowed) > 0 && !allowed[name] {
+			return false
+		}
+		return true
+	}
+}

@@ -1,0 +1,26 @@
+# Binaries
+/bin/
+/dist/
+/lrmcp.exe
+/lrmcp
+
+# Local configuration and secrets
+/local-runtime-mcp.yaml
+*.local.yaml
+.env
+
+# Local scratch data
+/tmp/
+/.pytest_cache/
+/browser-extension/node_modules/
+/browser-extension/sdk/
+/native/computer-windows/target/
+/internal/computer/worker_windows_*.exe
+/cloudflared
+/cloudflared.exe
+
+# Editors and operating systems
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
