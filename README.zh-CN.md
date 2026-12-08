@@ -1,289 +1,126 @@
 <div align="center">
 
-# Local Runtime MCP (`lrmcp`)
+# Local Runtime MCP — Coding Agent Edition (`lrmcp`)
 
-**一枚单文件常驻守护进程，让本地与云端 MCP 客户端通过以 `run` / `wait` / `session` 为核心的少量原语和有状态并发 JS 编排引擎，统一掌控你的本机进程、原子文件、完整 Chrome DevTools（原生根级 CDP + 进程级 `Tracing.start`）与 Windows 原生桌面。**
+**将通用 Chat 客户端（Gemini / ChatGPT / Claude 等）通过一枚本地 Go 单二进制 MCP 守护进程，直接改造成具备 ZCode 级工程手感的本地 Coding Agent 工作台，同时完整保留上游的浏览器根级 CDP 与 Windows 桌面 UIA 能力。**
 
-> **公开分支。** 这是 [ChasePassion](https://github.com/ChasePassion) 维护的
-> [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp) 公开分支。
-> 保留上游运行时，并新增 ZCode 风格的 coding 工具
-> （`Read`、`Write`、`Edit`、`ApplyPatch`、`Bash`、`TaskOutput`、`TaskStop`、`Glob`、`Grep`、`Skill`）。
-> 上游仍是参考实现。
+> **开源声明与分支说明**：本项目并非从零原创，而是基于 **[hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)**（GNU AGPL v3.0 only）改造的 Coding Agent 分支（由 [ChasePassion](https://github.com/ChasePassion) 维护），Harness 工具契约与系统提示词设计深度参考了 **[zai-org/ZCode](https://github.com/zai-org/ZCode)**（Apache License 2.0）。上游仓库仍为底层运行时与浏览器/桌面引擎的参考实现。
 
 [![Repository](https://img.shields.io/badge/repo-ChasePassion%2Flocal--runtime--mcp-blue?style=flat-square)](https://github.com/ChasePassion/local-runtime-mcp)
 [![Upstream](https://img.shields.io/badge/upstream-hicancan%2Flocal--runtime--mcp-555?style=flat-square)](https://github.com/hicancan/local-runtime-mcp)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
-[![Rust](https://img.shields.io/badge/Rust-Windows%20UIA-DEA584?style=flat-square&logo=rust&logoColor=black)](native/computer-windows)
 [![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555?style=flat-square)](#安装与构建)
 
 [English](README.md) · **简体中文**
 
-[为什么选 `lrmcp`](#为什么选-lrmcp) · [Coding 工具](#本分支新增的-coding-工具) · [大一统架构](#大一统架构) · [核心原语](#核心原语与扩展工具) · [快速上手](#快速上手) · [远程隧道与 OAuth](#远程隧道与-oauth) · [Web & App MCP 沉淀](#web-mcp--app-mcp-正向沉淀) · [活动台与审计](#活动台与审计) · [安全与许可](#安全隐私与许可)
+[为什么要改造](#为什么要改造) · [核心能力与改动清单](#核心能力与改动清单) · [工具一览](#工具一览) · [快速上手](#快速上手) · [构建与测试](#安装与构建) · [开源协议与合规说明](#安全隐私与开源协议) · [引用与致谢](#引用与致谢)
 
 </div>
 
 ---
 
-## 为什么选 `lrmcp`
+## 为什么要改造
 
-传统 MCP 方案把几十个扁平单步工具塞进各自独立的 Node/Python 子进程：每读一个文件、点一次按钮、查一条网络请求都要往返大模型一轮，把几十 KB 原始 DOM 和 JSON 倒进上下文；每换一个 IDE 或重启会话，Edge/Chrome 还得反复弹一次远程调试授权框。
+同一个强模型在专业 Coding Agent（如 ZCode、Claude Code）里写代码表现极强，但通过传统通用 MCP 接到 Chat 客户端里却经常显得笨拙，核心原因在 **Harness 错配**：
 
-`lrmcp` 把整套能力收敛进**一枚 ~33 MB、零外部运行时依赖的 Go 单二进制守护进程**（内嵌 Rust Windows UIA 引擎 + SQLite WAL/FTS5 审计库 + 本地活动台 `/ui`），对外提供以 **`run` / `wait` / `session`** 为核心的少量原语，以及额外的 coding 工具：
+- 通用脚本型 MCP 要求模型每次读文件、改几行代码都手写 JS/JSON 胶水，带来严重的双重转义错误与认知税；
+- `json.Marshal` 套娃输出夹带大量元数据和 `\u003c` HTML 转义，严重干扰模型阅读代码；
+- 缺少服务端 `readFileState`、8 级容错匹配、Windows CRLF/GBK 保真写回、`.gitignore` 感知搜索、持久 `cwd` 与大输出落盘预算。
 
-| 维度 | 传统扁平 MCP / `chrome-devtools-mcp` | `lrmcp`（v18） |
+本分支在完整保留上游 `lrmcp` **单文件常驻守护进程、共享浏览器根级 CDP、Rust Windows UIA、SQLite 审计台与热插拔隧道** 的基础上，彻底重构了面向模型的 MCP Harness，使任意支持 MCP 的 Chat 宿主都能直接获得原生 Coding Agent 体验。
+
+---
+
+## 核心能力与改动清单
+
+相较于上游 `hicancan/local-runtime-mcp`，本分支主要新增与重构了以下模块：
+
+1. **ZCode 风格一等 Coding 工具面**
+   - 直接暴露 `Read`、`Write`、`Edit`、`ApplyPatch`、`Bash`、`TaskOutput`、`TaskStop`、`Glob`、`Grep` 与 `Skill`，工具 Description 与 MCP `ServerOptions.Instructions` 对齐 ZCode 行为契约，全部返回干净纯文本（图片直出原生 `ImageContent`）。
+2. **文件读写改工程闭环（`internal/filesystem/`）**
+   - **编码与换行符保真**：自动识别 UTF-8 / UTF-8-BOM / UTF-16LE / GB18030，内部统一 LF 逻辑文本，写回时按原编码与原 LF/CRLF 原子落盘。
+   - **服务端 `readFileState` 守卫**：告别手抄 64 位 SHA-256，服务端自动校验先读后改与外部变更（stale guard），对未变化同范围 `Read` 返回去重提示。
+   - **8 级保守兜底匹配**：`Edit` 依次尝试 `exact` → `quote_normalized` → `line_number_prefix_stripped` → `escape_normalized` → `unicode_escape_normalized` → `line_trimmed` → `indentation_flexible` → `block_anchor`，严格拒绝歧义匹配。
+   - **事务级 `ApplyPatch`**：支持 `*** Begin Patch` / `Add File` / `Update File` / `Move to` / `Delete File`，全部文件与 hunk 预校验通过后再统一落盘。
+3. **适配 Windows 与云端网关的 Shell 执行器（`internal/mcpserver/coding_shell.go`）**
+   - Windows 下自动使用 PowerShell 7（`pwsh.exe`），强制 UTF-8、注入 `NO_COLOR=1` 与 `$PSStyle.OutputRendering = 'PlainText'` 消除 ANSI 乱码，并在工具描述中明确告知 PowerShell 语法。
+   - 跨调用持久 `cwd`，短命令同步直返减少轮询延迟。
+   - **远端链路默认 15s 自动转后台**：针对 `http` / `openai` / `cloudflare` 链路，默认前台等待 15s（本地 `local` 保持 120s），超时自动转后台并返回 `task_id` 与日志文件路径，避免撞穿云端 MCP 20s 网关超时。
+4. **上下文预算与防撑爆保护（`internal/mcpserver/result_budget.go`）**
+   - 成功大输出（> 30KB）自动落盘至 `~/.lrmcp/artifacts/`，返回 `<persisted-output>` 2KB 预览与完整路径。
+   - 失败命令输出保留前 5,000 + 后 5,000 字符，发生截断时保留日志文件并附带 `Full output saved to: <path>`。
+   - `Read` 单次文本上限 100KB；`Glob` / `Grep` 超限时附带明确截断提示与总命中数；`run` 溢出 256KB 自动落盘并返回 `output_path`。
+5. **本地 Skills 与 ZCode MCP 生态直通**
+   - **`Skill` 工具**：自动扫描 `~/.agents/skills`，将技能目录（`name + description`）直接呈现在工具描述中，按需实时读取 `SKILL.md` 并展开 `${CLAUDE_SKILL_DIR}` / `${ZCODE_SKILL_DIR}`。
+   - **ZCode 外部 MCP 直透**：守护进程启动时后台读取 `~/.zcode/cli/config.json` 中已启用的 `mcp.servers`（支持 `stdio` / `http` / `sse`），自动以 `mcp__<server>__<tool>` 暴露并热同步。
+6. **保留上游 `run` 逃生舱并完成瘦身**
+   - `run`（Goja 并发 JS 引擎 + 浏览器根级 CDP + Rust Windows UIA）完整保留，但从描述中移除 `fs.*`/`proc.*` 诱导，关闭 `json.Marshal` 的 HTML 转义，裁剪成功 `sub_ops` 噪音（完整审计仍保留在 `/ui` 与 SQLite）。
+
+---
+
+## 工具一览
+
+| 分类 | 工具 | 说明 |
 | --- | --- | --- |
-| **工具门面** | 25–40 个零散工具，Schema 臃肿、单步串行往返 | **以 `run` / `wait` / `session` 为核心的原语** + **本分支新增的 ZCode 风格 coding 工具**（见 [Coding 工具](#本分支新增的-coding-工具)）+ 主人审批的站点/软件协议 |
-| **并发与状态** | 每步来回刷大模型，中间数据撑爆上下文 | **按会话常驻的并发 JS 引擎**（`Promise.allSettled`、AST 跨轮持久化、裸表达式回显）——内存内过滤，只吐精炼结果 |
-| **浏览器与 DevTools** | 每端独立 `npx`/Node 进程，换端反复弹窗；扩展 `chrome.debugger` 弹横幅冲突 | **全机唯一浏览器根级 CDP 长连接**（`DevToolsActivePort`）：点一次允许，全端共享免打扰。完整 DevTools + **进程级 `Tracing.start`** + 内核 Performance API + **AX 增量 Diff（体积 -77.8%）** |
-| **配套浏览器扩展** | 沉重的 `debugger` 调度器 | **瘦身零 `debugger` 扩展（~800 行 TS）**，仅管 Web Bridge 网页互联、主人 `L` 审批面板与原生 `tabGroups` |
-| **跨域协同与云端** | 仅限本地浏览器，各工具割裂 | 原生 `proc`（pipe/PTY）、SHA-256 原子 `fs`、`img`、Rust Windows WGC/UIA 桌面控制，外加热插拔 **OpenAI & Cloudflare 隧道** |
-| **治理与隐私** | 无跨端任务审计、常留僵尸标签页 | 嵌入式 **SQLite WAL + FTS5 审计**、本机 `/ui` 活动台、`session(done)` 自动回收临时页、**零外部遥测** |
+| **文件读写与编辑** | `Read`、`Write`、`Edit`、`ApplyPatch` | `cat -n` 行号读取、图片直出、8 级容错替换、多文件事务补丁 |
+| **命令与后台任务** | `Bash`、`TaskOutput`、`TaskStop` | 持久 `cwd`、Windows `pwsh` 纯文本 UTF-8、远端 15s 自动转后台 |
+| **代码库搜索** | `Glob`、`Grep` | 优先直调 `fd` / `rg`（遵守 `.gitignore`、无二进制时自动 Go 降级） |
+| **技能与生态桥接** | `Skill`、`mcp__<server>__<tool>` | 复用 `~/.agents/skills` 与 `~/.zcode/cli/config.json` 外部 MCP |
+| **浏览器 / 桌面 / 编排** | `run`、`wait`、`session` | 继承自上游的共享根级 CDP、Windows UIA、并发 JS 编排与临时标签页回收 |
 
----
-
-## 本分支新增的 Coding 工具
-
-本分支在 `run` / `wait` / `session` 原语之外，新增一层 ZCode 风格的 coding 工具：
-
-- `Read`、`Write`、`Edit`、`ApplyPatch`：文件读取与精确修改
-- `Bash`、`TaskOutput`、`TaskStop`：shell 命令与后台任务
-- `Glob`、`Grep`：文件与内容搜索
-- `Skill`：加载本地技能
-
-多域并发仍以核心原语为主；coding 工具是面向文件操作的便利层。
-
-这些工具大多是对现有文件与进程服务的薄封装，`Skill` 读取本地技能定义；具体限制和超时以各工具描述为准。
-
-`run` 原语仍然保留，用于浏览器、桌面、进程、文件和图片等操作。配置了上游 MCP 服务器时，它们的工具会以 `mcp__<server>__<tool>` 的形式暴露。
-
----
-
-## 大一统架构
-
-全机只运行一个独立的用户会话守护进程，统一托管本机总线（`127.0.0.1:9317`）、原生浏览器根级 CDP 长连（Edge/Chrome `DevToolsActivePort`）、回环轻扩展桥（`127.0.0.1:9315`）与热插拔公网面（`127.0.0.1:9316`）。关闭任何 IDE 或 CLI 都不会让守护进程或浏览器长连接掉线。
-
-```mermaid
-flowchart TB
-    subgraph Callers["① 多端调用侧（本质同构 · 只差网线与 Grant 权限）"]
-        Local["本地客户端<br/>IDE / CLI / WSL<br/>无状态 stdio 薄代理 → :9317"]
-        Cloud["云端客户端<br/>ChatGPT / Gemini / 远端<br/>热插拔 OpenAI & Cloudflare → :9316"]
-        Scoped["受控应用与主人<br/>命名 Bearer 令牌 · 本机 /ui"]
-    end
-
-    subgraph Runtime["② 本机唯一常驻核心（lrmcp 单二进制） ⇄ 零 debugger 轻扩展"]
-        direction LR
-        subgraph Daemon["lrmcp Go 单二进制守护进程（用户会话常驻）"]
-            MCP["核心原语<br/>run · wait · session<br/>+ Coding 工具<br/>+ 可选 capability_propose<br/>+ 已批准的 Web / App MCP 协议"]
-            VM["有状态并发 JS 编排引擎（Goja AST）<br/>跨轮变量/类常驻 · Promise.allSettled<br/>严格 snake_case · help() · Web 全局对象"]
-            CDP["原生 Go 浏览器根级 CDP 引擎<br/>全端共享单 WS · 零竞态开页<br/>AX Diff · Network · CSS · Tracing.start"]
-            GOV["主权治理与审计<br/>SQLite WAL + FTS5 · /ui 活动台<br/>临时页自动回收 · SDK 级只读沙箱"]
-            MCP --> VM
-            VM --> CDP
-            VM -. 审计流 .-> GOV
-        end
-        Ext["瘦身扩展（~800 行 TS · 零 debugger）<br/>1. Web Bridge（:9315 网页零密钥反向调能力）<br/>2. 主人 L 审批与授权面板<br/>3. 原生 Tab Groups 标签组"]
-        Daemon <-->|":9315 本机回环 WS+HTTP"| Ext
-    end
-
-    subgraph World["③ 对称的能力世界（通用探索 → 编译沉淀 → 全端复用）"]
-        OS["本机操作系统与软件世界<br/>探索：proc · fs · desktop (Rust UIA) · img<br/>沉淀：App MCP (capabilities/&lt;app&gt;/)"]
-        Browser["真实 Chromium 浏览器（复用主账号登录态）<br/>探索+DevTools：直连根 CDP (9222/57419)<br/>沉淀：Web MCP (capabilities/&lt;site&gt;/)"]
-    end
-
-    Local --> MCP
-    Cloud --> MCP
-    Scoped --> MCP
-    VM -->|"原生 Go + 内嵌 Rust UIA"| OS
-    CDP ==>|"直连浏览器根级 CDP WS（点一次允许全端复用）"| Browser
-    Browser -. "Web Bridge（网页调本机 / 跨站互调）" .-> Ext
-```
-
----
-
-## 核心原语与扩展工具
-
-| 原语 | 职责 |
-| --- | --- |
-| **`run(title, code, done_title?, yield_ms?, max_output_bytes?, session_id?, files?)`** | 在当前会话的持久 JS 虚拟机里并发调度 `proc`、`fs`、`browser`、`desktop`、`img`、`caps`、`emitImage`、`print`、`sleep`、`help()` 以及标准 Web 全局对象（`URL`、`URLSearchParams`、`atob`、`btoa`、`setTimeout`、内嵌 IANA `tzdata` 的 `Intl.DateTimeFormat` 与 `Date.toLocale*String`）。顶层 `let`/`const`/`var`/`function`/`class` 跨轮保留；末尾裸表达式自动回显在 `cell.value`。 |
-| **`wait(cell_id, yield_ms?, terminate?)`** | 续接耗时较长的执行单元、收集增量输出与图片，或随时一键终止。 |
-| **`session(action='start'\|'update'\|'done', ...)`** | 单次只读查询可直接调用 `run` 免开闭会话；多步任务或打开浏览器标签页时用 `start` 建立命名任务线，`done` 时自动关闭未移交用户的临时标签页并明确回传 `closed_tabs`。 |
-| **`capability_propose(name, definition, script)`** | 仅在启用能力目录时暴露。模型探索完某个网站后，把可复用步骤写成确定性脚本提交提案，经主人在扩展 `L` 面板审代码批准后正式生效。 |
-
-本分支还提供上文的 coding 工具。
-
-### 一轮调用，多域真并发示例
-
-```js
-// 在一次 `run` 内并发完成网页开页、本地配置按行读取、命令执行与全套只读检查：
-const [tab, cfg, ver] = await Promise.all([
-  browser.open("https://example.com", { active: false }),
-  fs.read("D:\\Dev\\local-runtime-mcp\\config.example.yaml", { start_line: 1, end_line: 25 }),
-  proc.run("lrmcp", ["version"]),
-]);
-
-const [snap, css, reqs] = await Promise.all([
-  tab.snapshot({ diff: true }),                                  // 增量 AX Diff
-  tab.css("a"),                                                  // 自动初始化 DOM + 计算/命中样式
-  tab.network({ resource_types: ["document", "fetch", "xhr"] }), // 从第 0 字节捕获主文档
-]);
-
-// 末尾裸表达式自动回显到 cell.value，无需手写 print/return：
-({
-  title: tab.title,
-  version: ver.stdout.trim(),
-  configLines: cfg.end_line,
-  docStatus: reqs[0]?.status,
-  linkColor: css.computed.color,
-  axLines: snap.text.split("\n").length,
-})
-```
-
-<details>
-<summary><strong>内置 JS SDK 完整速查（在 <code>run</code> 内随时执行 <code>help(topic?)</code> 同样可得）</strong></summary>
-
-所有 SDK 选项严格使用 `snake_case` 并开启 `DisallowUnknownFields`：传错参数立即附带正确签名报错，且无论是否被 `Promise.allSettled` 捕获，都会完整记入 `sub_ops` 与 `sub_op_errors`。
-
-- **`proc`** — 原生进程与交互式 PTY（直接传 `(program, args)` 免去壳层转义）：
-  - `proc.run(program, args?, { cwd?, env?, stdin?, keep_stdin_open?, timeout_seconds?, max_output_bytes?, max_output_tokens?, yield_time_ms?, io_mode?: "pipe"|"pty", columns?, rows? })`
-  - `proc.run({ cmd, shell?: "pwsh"|"cmd"|"bash"|"sh", cwd?, env?, ... })`
-  - `proc.continue({ session_id, output_cursor?, stdin?, close_stdin?, terminate?, yield_time_ms? })` · `proc.kill(session_id)`
-- **`fs`** — 路径锁 + SHA-256 乐观锁原子文件系统：
-  - `fs.list(path, { max_depth?, include_hidden?, max_entries? }?)`
-  - `fs.stat(path, { with_sha256? }?)`
-  - `fs.read(path, { start_line?, end_line?, line_count?, max_bytes?, with_sha256? }?)`（1-based 闭区间）
-  - `fs.write(path, content, { mode?: "create"|"replace", expected_sha256?, create_parents? }?)`
-  - `fs.patch(path, [{ before?, old, new, after? }], expected_sha256)`
-  - `fs.search(path, query, { regex?, case_sensitive?, include_hidden?, max_results? }?)`
-- **`browser` 与 `TabHandle`** — 原生浏览器根级 CDP（自动发现 Edge/Chrome `DevToolsActivePort`）：
-  - `browser.status()` · `browser.connect(browser_id?)` · `browser.tabs(browser_id? | { browser_id?, include_workers? }?)`
-  - `browser.open(url, { browser_id?, active?, control_id?, session_name?, group? }?)`（先建 `about:blank` → 附着开全观测域 → `Page.navigate` → 等加载完毕，零竞态不漏主文档）
-  - `browser.tab(id)` · `browser.cdp(method, params?, browser_id?)` · `browser.cleanup()`
-  - `browser.traceStart({ browser_id?, tab_id?, reload?, ignore_cache?, categories? }?)` · `browser.traceStop(file_path?, browser_id?)`（`IO.read` 无损落盘原始轨迹 + 直接读取浏览器内核 Web Performance API：`ttfb_ms`、`fcp_ms`、`lcp_ms`、`dcl_ms`、`load_ms`、`cls`）
-  - `tab.goto(url)` · `reload()` · `back()` · `forward()` · `close()` · `markHandoff()`
-  - `tab.snapshot({ diff?: true, max_elements?, max_text? }?)` · `tab.screenshot({ full_page?, clip_x?, clip_y?, clip_width?, clip_height? }?)` · `tab.eval(jsOrFn, ...args)` · `tab.cdp(method, params?)`
-  - 带自动等待的语义定位器：`tab.getByRole(role, nameOrOpts?)` · `getByText` · `getByLabel` · `getByPlaceholder` · `locator(css)` → `.click()` / `.doubleClick()` / `.hover()` / `.fill(t)` / `.type(t)` / `.press(k)` / `.select(o)` / `.check(b)` / `.uploadFiles(paths)` / `.waitFor({ timeout_ms? })` / `.nth(i)`
-  - 全套 DevTools：`tab.network({ resource_types?, url_contains?, include_preserved?, failed_only?, limit? }?)` · `tab.networkBody(request_id)` · `tab.console({ levels?, limit? }?)` · `tab.emulate({ width?, height?, mobile?, cpu_throttling_rate?, network_preset?, color_scheme?, reduced_motion?, forced_colors?, user_agent?, geolocation?, extra_headers? })` · `tab.css(selectorOrLoc)` · `tab.heapSnapshot(file_path?)` · `tab.logpoint(url, line, expr, col?)` · `tab.screencastStart(opts?)` · `tab.screencastStop()`
-- **`desktop`** — 内嵌 Rust Windows Graphics Capture（窗口被遮挡也能清晰抓帧）+ UI Automation（观察和语义控件操作绝不抢焦点；仅物理键鼠需借用独占令牌，屏幕底部带可随时点停的提示条）：
-  - `desktop.targets({ pid?, title?, process? }?)` · `desktop.state(opts?)` · `desktop.wait(opts)` · `desktop.action(act)` · `desktop.control("status"|"acquire"|"release", opts?)`
-- **`img` 与 `emitImage`** — `img.read(path, { max_bytes?, max_pixels?, crop_x?, crop_y?, crop_width?, crop_height?, max_width?, max_height? }?)` · `emitImage(imgOrShotOrPath, label?)` 直接回传原生 MCP 多模态图片。
-- **`caps` 与标准全局对象** — `caps.list()` · `caps.call(name, args?, browser_id?, tab_id?)` · `print(...)` · `sleep(ms)` · `setTimeout` / `clearTimeout` · `URL` / `URLSearchParams` · `atob` / `btoa` · `Intl.DateTimeFormat` / `Date.toLocale*String`（内嵌 IANA `tzdata`） · `help(topic?)`。
-
-</details>
+> 完整设计规格见 [docs/coding-agent-harness-design.md](docs/coding-agent-harness-design.md)。
 
 ---
 
 ## 快速上手
 
-### 1. 下载与初始化
-
-本分支暂时没有打包好的 Release。[从源码构建](#安装与构建) 到独立便携目录：
+### 1. 初始化守护进程与浏览器扩展
 
 ```powershell
-# 1. 初始化本机面（127.0.0.1:9317），让所有客户端共享同一常驻守护进程
+# 1. 初始化本地总线（127.0.0.1:9317）
 ./lrmcp.exe setup local
 
-# 2. 初始化瘦身扩展桥（127.0.0.1:9315），用于 Web Bridge、L 面板与标签分组
+# 2. （可选）初始化轻量化浏览器扩展（127.0.0.1:9315），用于 Chrome/Edge 调试
 ./lrmcp.exe setup browser
 ```
 
-### 2. 开启浏览器原生远程调试（每个浏览器只需一次）
+### 2. 接入本地或云端 MCP 客户端
 
-- 打开 `edge://inspect`（Edge）或 `chrome://inspect/#remote-debugging`（Chrome）打开 **远程调试** 开关。
-- 在 `edge://extensions` / `chrome://extensions` 开启开发者模式，加载解压出来的 `browser-extension` 目录（无需 `"debugger"` 权限）。
-- 首次发起 CDP 连接时，在浏览器弹出的原生确认框点一次 **允许**。只要浏览器与守护进程未重启，此后所有本地与云端客户端均复用这一根长连接，不再反复弹窗。
-
-### 3. 接入任意本地 MCP 客户端
+**本地 stdio 客户端（IDE / CLI）**：
 
 ```json
 {
   "mcpServers": {
     "lrmcp": {
-      "command": "D:\\Dev\\local-runtime-mcp\\lrmcp.exe",
+      "command": "E:\\code\\local-runtime-mcp-runtime\\lrmcp.exe",
       "args": ["serve", "--transport", "stdio", "--agent", "my-client"]
     }
   }
 }
 ```
 
-首个接入的 `stdio` 客户端会在守护进程未运行时自动拉起独立后台进程，自身仅作无状态薄代理。
-
----
-
-## 远程隧道与 OAuth
-
-在运行中的守护进程上**零重启热插拔**公网外线，插拔过程完全不打断本地客户端或浏览器长连接：
+**云端 Chat 客户端（Gemini / ChatGPT 等，通过隧道接入）**：
 
 ```powershell
-# 热插 OpenAI Secure MCP Tunnel（支持到期自动断开租约）
-./lrmcp.exe tunnel up openai --ttl 2h
+# 启动常驻守护进程
+Start-Process ./lrmcp.exe -ArgumentList "daemon" -WindowStyle Hidden
 
-# 热插 Cloudflare Tunnel + 公网回环 HTTP（127.0.0.1:9316）
+# 热插拔 Cloudflare 或 OpenAI 隧道
 ./lrmcp.exe tunnel up cloudflare
-
-# 实时将任意外线收紧为严格只读（在 JS SDK 层硬拦截写与进程执行）
-./lrmcp.exe grant remote openai --read-only
-
-# 拔掉单条或全部外线（拔除后外网暴露面严格为 0）
-./lrmcp.exe tunnel down all
+./lrmcp.exe status
 ```
 
-<details>
-<summary><strong>OAuth、命名远端令牌与环境变量配置</strong></summary>
+更多连接方式与环境变量配置见 [docs/connections.zh-CN.md](docs/connections.zh-CN.md)。
 
-复制 `config.example.yaml` 为同目录 `local-runtime-mcp.yaml`（优先级：**命令行参数 > `LOCAL_RUNTIME_MCP_*` 环境变量 > YAML > 默认值**）：
-
-```powershell
-# 注册 OAuth 客户端（如 Gemini / ChatGPT 连接器）并绑定精确回调地址
-./lrmcp.exe setup oauth --client-name gemini --redirect-uri "https://<callback-host>/<path>"
-./lrmcp.exe setup oauth --client-name gemini --show
-
-# 签发独立命名的 Bearer 令牌（与 OAuth 在 :9316 共存）
-./lrmcp.exe setup remote-token --id worker-1 --read-only
-
-# 注册本机受控应用令牌
-./lrmcp.exe setup client --id my-app
-```
-
-| 环境变量 | 对应 YAML 字段 |
-| --- | --- |
-| `LOCAL_RUNTIME_MCP_LOCAL_LISTEN` / `_LOCAL_TOKEN` | `local.listen` / `local.token` |
-| `LOCAL_RUNTIME_MCP_BROWSER_LISTEN` / `_BROWSER_TOKEN` | `browser.listen` / `browser.token` |
-| `LOCAL_RUNTIME_MCP_OPENAI_TUNNEL_ID` / `_API_KEY` | `openai.tunnel_id` / `openai.api_key` |
-| `LOCAL_RUNTIME_MCP_HTTP_LISTEN` / `_PUBLIC_HOST` / `_AUTH` / `_BEARER_TOKEN` | `http.*` |
-| `LOCAL_RUNTIME_MCP_OAUTH_OWNER_TOKEN` | `http.oauth.owner_token` |
-| `LOCAL_RUNTIME_MCP_CLOUDFLARE_TUNNEL_TOKEN` / `_CLOUDFLARED` | `cloudflare.tunnel_token` / `cloudflare.binary` |
-| `LOCAL_RUNTIME_MCP_CLIENT_TOKEN_<ID>` / `_REMOTE_TOKEN_<ID>` | `grants.clients` / `grants.remote.tokens` |
-
-完整接入步骤见 [docs/connections.md](docs/connections.md)。
-
-</details>
-
----
-
-## Web MCP & App MCP 正向沉淀
-
-`lrmcp` 把高成本、不稳定的网页摸索持续“编译”成可版本化迭代的确定性站点与软件协议：
-
-1. **探索**：先用 `run`（`tab.snapshot`、`tab.network`、`tab.eval`）摸清陌生网站或桌面软件。
-2. **提案**：在启用能力目录时，通过 `capability_propose(name, definition, script)` 提交带精确域名与输入/输出 JSON Schema 的确定性脚本。
-3. **审批与复用**：主人在扩展 **`L` 面板** 审完代码点批准，即刻落盘至 `capabilities/<site>/`（Web MCP）或 `capabilities/<app>/`（App MCP）并热重载——底层直接走 Go 原生 CDP 执行并校验来源与 Schema，同时供所有 MCP 客户端（直接调用或在 `run` 内经 `caps.call(...)` 并发混编）与获得主人授权的网页（经 `:9315` **Web Bridge** 零密钥调用）共同复用。
-
----
-
-## 活动台与审计
-
-每一次调用都按任务线沉淀进纯 Go 嵌入式 **SQLite WAL + FTS5** 审计库（`lrmcp-audit.db`），支持 `title` → `done_title` 双态摘要翻转、细粒度 `sub_ops` 耗时与错参追踪，以及空置 15 分钟自动衰减为 `idle`。
+### 3. 本地活动台与审计
 
 ```powershell
-# 打开仅本机可访问的活动台（http://127.0.0.1:9317/ui/）
+# 打开本机审计活动台（http://127.0.0.1:9317/ui/）
 ./lrmcp.exe ui
 
-# CLI 三层钻取排查
+# CLI 审计查询
 ./lrmcp.exe audit list --limit 10
-./lrmcp.exe audit events --session <ID> --compact
-./lrmcp.exe audit show <EVENT_ID>
-./lrmcp.exe audit search "example.com" --compact
 ./lrmcp.exe audit tail
 ```
 
@@ -291,43 +128,40 @@ const [snap, css, reqs] = await Promise.all([
 
 ## 安装与构建
 
-| 平台 | 进程、文件、图片 | 浏览器原生 CDP + DevTools | 桌面 UIA 控制 |
-| --- | --- | --- | --- |
-| **Windows amd64** | 完整支持 | Chromium 120+（`DevToolsActivePort`）+ 瘦身扩展 | 内嵌 Rust WGC + UIA |
-| **Linux amd64 / arm64** | 完整支持 | Chromium 120+（`DevToolsActivePort`）+ 瘦身扩展 | 明确返回平台不可用 |
-
-<details>
-<summary><strong>从源码构建与测试（Go 1.27 · Node.js 24 · Rust 1.96）</strong></summary>
+需要 Go 1.27+（完整构建浏览器扩展和 Windows UIA 原生工作器需 Node.js 24 与 Rust 1.96）：
 
 ```powershell
-# 1. 构建并测试瘦身浏览器扩展（同步更新 internal/version/version.go）
-Push-Location browser-extension
-npm ci && npm run build && npm test
-Pop-Location
+# 1. 运行核心测试
+go test -count=1 ./internal/filesystem/... ./internal/mcpserver/... ./internal/jsrt/...
 
-# 2. （Windows）构建内嵌 Rust UIA 工作器——全新克隆必须执行，修改 native/ 后也要重跑
-./scripts/build-native.ps1
-
-# 3. 运行全量测试并编译单文件二进制
-go test -count=1 ./...
-go vet ./...
+# 2. 编译单二进制守护进程
 go build -trimpath -ldflags="-s -w" -o lrmcp.exe ./cmd/lrmcp
 ```
 
-</details>
+如为全新克隆且需要重新构建 Windows UIA 原生模块或浏览器扩展：
+
+```powershell
+Push-Location browser-extension; npm ci; npm run build; Pop-Location
+./scripts/build-native.ps1
+```
 
 ---
 
-## 安全、隐私与许可
+## 安全、隐私与开源协议
 
-- 通过认证的客户端以运行 `lrmcp` 的系统账户权限执行；本机面（`127.0.0.1:9317`）与扩展桥（`127.0.0.1:9315`）严格拒绝非回环主机、跨源请求与代理头。
-- 远端外线严格遵循 `grants.remote` 权限边界（含 SDK 级只读沙箱），OAuth 授权持久化仅写入 SHA-256 摘要（`lrmcp-oauth-grants.json`，磁盘零明文令牌）。
-- **零遥测、零静默上报**——除你主动插上的隧道之外，一切数据留在本地。
-- 详见 [SECURITY.md](SECURITY.md)、[PRIVACY.md](PRIVACY.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
-- 遵循 [GNU AGPL v3.0 only](LICENSE) 开源许可。
+- **权限边界**：通过认证的客户端以运行 `lrmcp` 的系统账号权限执行操作；本机面（`127.0.0.1:9317`）与扩展桥（`127.0.0.1:9315`）严格拒绝非回环访问。
+- **远端只读保护**：`grants.remote` 支持服务端只读模式（`lrmcp grant remote <target> --read-only`），在只读模式下写文件、执行命令与外部 MCP 调用均会被服务端拦截。
+- **零遥测**：除你主动启用的隧道与外部 MCP 外，所有审计日志与运行数据均留在本地。详见 [SECURITY.md](SECURITY.md)、[PRIVACY.md](PRIVACY.md) 与 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+- **开源协议**：遵循上游 **[GNU Affero General Public License v3.0 only (AGPL-3.0-only)](LICENSE)**。基于本仓库的二次修改与网络服务分发须继续遵守 AGPL-3.0 条款，保留原作者版权声明、许可文本及修改说明。
 
-## 分支与上游
+---
 
-- 本分支：[ChasePassion/local-runtime-mcp](https://github.com/ChasePassion/local-runtime-mcp)
-- 上游：[hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)
-- 许可：GNU AGPL v3.0 only，保留上游版权声明与署名。
+## 引用与致谢
+
+本项目站在以下优秀开源项目的肩膀上完成，特此致谢并列出完整引用：
+
+1. **[hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)**（License: `AGPL-3.0-only`）  
+   本项目的上游基座，提供了单二进制 Go 守护进程、Goja 并发 JS 运行时、浏览器根级 CDP 引擎、Rust Windows UIA、SQLite WAL/FTS5 审计台以及热插拔远程隧道架构。
+2. **[zai-org/ZCode](https://github.com/zai-org/ZCode)**（License: `Apache-2.0`）  
+   本项目 Coding Agent Harness 改造的核心设计参考，借鉴了其 `apps/zcode-cli` 中的系统提示词契约、一等编码工具接口（`Read`/`Write`/`Edit`/`ApplyPatch`/`Bash`/`Glob`/`Grep`/`Skill`）、8 级保守编辑匹配策略、跨调用 `cwd` 捕获、编码/换行符保真、30KB 落盘预览与失败头尾截断机制，以及外部 MCP `mcp__<server>__<tool>` 接入模式。
+3. **本分支仓库**：[ChasePassion/local-runtime-mcp](https://github.com/ChasePassion/local-runtime-mcp)（License: `AGPL-3.0-only`）

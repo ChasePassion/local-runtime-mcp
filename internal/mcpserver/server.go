@@ -30,7 +30,15 @@ const instructions = `You are a coding agent working with the user on their loca
 - When a task matches a listed skill in Skill, invoke Skill(skill=...) first and follow its instructions.
 - Use run for browser CDP debugging, Windows desktop automation, or multi-step scripting that dedicated tools cannot cleanly express. Use wait to continue a running cell.
 - Use session(action='start', workspace=...) for a multi-step task, and session(action='done') when finished to reclaim temporary resources.
+- For multi-step work, use TodoWrite to keep a short working plan and update it as results arrive. TodoWrite without arguments recalls the plan after context loss. This is a planning aid, not a prerequisite for using any tool.
 - Reference code as file_path:line_number. Read an existing file before editing it. After a successful edit, the file state is tracked; re-read if external changes are suspected.
+- Use TaskOutput(task_id=..., block=true, timeout=...) to wait for background Bash tasks, or block=false for a progress snapshot. Never use Bash Start-Sleep plus Get-Content loops to poll task logs.
+
+# Required Coding Verification
+- Prefer Edit or ApplyPatch for reviewable source changes. For a justified mechanical transformation, Bash scripts are available: inspect the resulting diff and validate affected behavior. Before deleting functions, search their call sites and update live dependencies; a function name alone does not prove it is dead code.
+- If an edit reports that the file has been modified since read, Read the current file, reconcile external changes, then retry a precise Edit or ApplyPatch. Never bypass this conflict with a script or whole-file overwrite.
+- After code changes, especially function removal or refactoring, run the project's relevant static analysis (linter/typecheck; for Python, pyflakes or an equivalent undefined-name check) AND exercise the affected real entry point or meaningful behavior tests. py_compile or syntax/build checks alone do not establish correctness. Fix failures before claiming completion; if checks cannot run, report the limitation explicitly.
+- Before any authorized git commit, inspect git status --short, git diff, and git diff --cached. Stage only intended changes; exclude run logs, generated runtime artifacts and temporary files. Review the staged diff before committing.
 
 # Coding & Action Discipline
 Write code that reads like the surrounding code: match its comment density, naming, and idiom.
@@ -99,6 +107,8 @@ type Managed struct {
 	taskOrder      []string
 	codingMu       sync.Mutex
 	codingSessions map[string]*codingSession
+	checkpoints    *audit.Store
+	checkpointErr  error
 }
 
 type toolSpec struct {
@@ -154,7 +164,9 @@ func NewManaged(deps Dependencies) *Managed {
 		ownsProcess:    ownsProcess,
 		activeTasks:    map[string]string{},
 		codingSessions: map[string]*codingSession{},
+		checkpoints:    deps.Audit,
 	}
+	managed.restoreActiveTasks()
 
 	static := []toolSpec{
 		runToolSpec(managed, deps.Wire),
@@ -165,6 +177,7 @@ func NewManaged(deps Dependencies) *Managed {
 	static = append(static, patchToolSpec(managed, deps.Filesystem, deps.Wire))
 	static = append(static, searchToolSpecs(managed, deps.Wire)...)
 	static = append(static, shellToolSpecs(managed, deps.Wire)...)
+	static = append(static, todoToolSpec(managed, deps.Wire))
 	if strings.TrimSpace(deps.SkillsDir) != "" {
 		static = append(static, skillToolSpec(deps.SkillsDir))
 	}

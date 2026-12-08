@@ -3,6 +3,7 @@ package mcpserver
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -14,25 +15,26 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	runtimeprocess "github.com/hicancan/local-runtime-mcp/internal/process"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 type codingTask struct {
-	id, outputPath, cwdPath, command string
-	done                             chan struct{}
-	stop                             chan struct{}
-	stopOnce                         sync.Once
-	result                           runtimeprocess.Result
-	err                              error
+	id, outputPath, cwdPath, scriptPath, command string
+	done                                         chan struct{}
+	stop                                         chan struct{}
+	stopOnce                                     sync.Once
+	result                                       runtimeprocess.Result
+	err                                          error
 }
 type bashInput struct {
 	Command     string `json:"command"`
 	Timeout     int    `json:"timeout,omitempty"`
 	Description string `json:"description,omitempty"`
 	Background  bool   `json:"run_in_background,omitempty"`
+	Shell       string `json:"shell,omitempty"`
+	CWD         string `json:"cwd,omitempty"`
 }
 type taskOutputInput struct {
 	TaskID  string `json:"task_id"`
@@ -43,8 +45,19 @@ type taskStopInput struct {
 	TaskID string `json:"task_id"`
 }
 
-func shellCommand(command string) (string, []string, error) {
-	if runtime.GOOS == "windows" {
+func shellCommand(command, shell string) (string, []string, error) {
+	shell = strings.ToLower(strings.TrimSpace(shell))
+	if shell == "" {
+		shell = strings.ToLower(strings.TrimSpace(os.Getenv("LRMCP_SHELL")))
+	}
+	if shell == "" {
+		if runtime.GOOS == "windows" {
+			shell = "powershell"
+		} else {
+			shell = "bash"
+		}
+	}
+	if shell == "powershell" || shell == "pwsh" {
 		program, err := exec.LookPath("pwsh.exe")
 		if err != nil {
 			program, err = exec.LookPath("powershell.exe")
@@ -55,14 +68,143 @@ func shellCommand(command string) (string, []string, error) {
 		script := `$OutputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new(); if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }; $global:LASTEXITCODE = 0; & {` + "\n" + command + "\n" + `}; $ok = $?; $code = if ($ok) { 0 } elseif ($global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } else { 1 }; if ($code -eq 0) { [System.IO.File]::WriteAllText($env:LRMCP_CWD_CAPTURE, (Get-Location).ProviderPath, [System.Text.UTF8Encoding]::new($false)) }; exit $code`
 		return program, []string{"-NoProfile", "-NonInteractive", "-Command", script}, nil
 	}
-	return "bash", []string{"-lc", "{\n" + command + "\n}; lrmcp_status=$?; if [ \"$lrmcp_status\" -eq 0 ]; then pwd -P > \"$LRMCP_CWD_CAPTURE\"; fi; exit \"$lrmcp_status\""}, nil
+	if shell != "bash" && shell != "git-bash" {
+		return "", nil, fmt.Errorf("unknown shell %q; use bash or powershell", shell)
+	}
+	program, pwd := "bash", "pwd -P"
+	bootstrap := ""
+	if runtime.GOOS == "windows" {
+		var err error
+		program, err = gitBashPath()
+		if err != nil {
+			return "", nil, err
+		}
+		pwd = "pwd -W"
+		// Git Bash's launcher may prepend its own tools to PATH. Select native
+		// OpenSSH after startup, while retaining all other Git/MSYS tool paths.
+		bootstrap = "if [ -n \"${LRMCP_NATIVE_SSH_DIR:-}\" ]; then\n  lrmcp_ssh_dir=\"$(cygpath -u \"$LRMCP_NATIVE_SSH_DIR\")\" && export PATH=\"$lrmcp_ssh_dir:$PATH\"\n  unset lrmcp_ssh_dir\nfi\n"
+	}
+	return program, []string{"-c", bootstrap + "{\n" + command + "\n}; lrmcp_status=$?; if [ \"$lrmcp_status\" -eq 0 ]; then " + pwd + " > \"$LRMCP_CWD_CAPTURE\"; fi; exit \"$lrmcp_status\""}, nil
 }
+
+func shellEnvironment(cwdPath, scriptPath string) map[string]string {
+	env := map[string]string{"LRMCP_CWD_CAPTURE": cwdPath, "NO_COLOR": "1", "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "CHERE_INVOKING": "1"}
+	if filepath.Ext(scriptPath) == ".sh" {
+		env["TERM"] = "dumb"
+		if runtime.GOOS == "windows" {
+			env["LANG"], env["LC_ALL"] = "C.UTF-8", "C.UTF-8"
+			root := os.Getenv("SystemRoot")
+			if root == "" {
+				root = os.Getenv("WINDIR")
+			}
+			env["LRMCP_NATIVE_SSH_DIR"] = ""
+			if root != "" {
+				dir := filepath.Join(root, "System32", "OpenSSH")
+				if info, err := os.Stat(filepath.Join(dir, "ssh.exe")); err == nil && !info.IsDir() {
+					env["LRMCP_NATIVE_SSH_DIR"] = dir
+				}
+			}
+		}
+	}
+	return env
+}
+
+func gitBashPath() (string, error) {
+	if p := os.Getenv("LRMCP_GIT_BASH"); p != "" {
+		return exec.LookPath(p)
+	}
+	var candidates []string
+	if git, err := exec.LookPath("git.exe"); err == nil {
+		dir := filepath.Dir(git)
+		candidates = append(candidates, filepath.Join(dir, "bash.exe"), filepath.Join(dir, "..", "bin", "bash.exe"), filepath.Join(dir, "..", "..", "bin", "bash.exe"))
+	}
+	for _, root := range []string{os.Getenv("ProgramFiles"), os.Getenv("ProgramFiles(x86)"), filepath.Join(os.Getenv("LOCALAPPDATA"), "Programs")} {
+		if root != "" {
+			candidates = append(candidates, filepath.Join(root, "Git", "bin", "bash.exe"))
+		}
+	}
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p, nil
+		}
+	}
+	return "", errors.New("Git Bash not found; set LRMCP_GIT_BASH to its bash.exe path, or use shell=powershell")
+}
+
+// Pass only a script path to CreateProcess, regardless of command length.
+// A file also leaves stdin available to commands inside the script.
+func shellScriptFile(args []string, dir string) ([]string, string, error) {
+	powershell := len(args) >= 2 && args[len(args)-2] == "-Command"
+	pattern := "script-*.sh"
+	if powershell {
+		pattern = "script-*.ps1"
+	}
+	file, err := os.CreateTemp(dir, pattern)
+	if err != nil {
+		return nil, "", err
+	}
+	path := file.Name()
+	script := args[len(args)-1]
+	if powershell {
+		script = "\uFEFF" + script
+	} // Windows PowerShell 5.1 needs the UTF-8 BOM.
+	_, err = file.WriteString(script)
+	closeErr := file.Close()
+	if err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		os.Remove(path)
+		return nil, "", err
+	}
+	if powershell {
+		args = append(append([]string(nil), args[:len(args)-2]...), "-ExecutionPolicy", "Bypass", "-File", path)
+	} else {
+		args = []string{"--noprofile", "--norc", filepath.ToSlash(path)}
+	}
+	return args, path, nil
+}
+
+func taskOutputResult(task *codingTask, completed bool) *mcp.CallToolResult {
+	status := "running"
+	var exit *int
+	var text string
+	var err error
+	if completed {
+		status = "completed"
+		exit = &task.result.ExitCode
+		text, _, err = taskOutput(task)
+		if task.err != nil {
+			status = "failed"
+			exit = nil
+		}
+	} else {
+		text, err = taskSnapshot(task.outputPath)
+		if text == "(Bash completed with no output)" {
+			text = ""
+		}
+	}
+	if err != nil && text == "" {
+		text = err.Error()
+	}
+	payload, _ := json.Marshal(struct {
+		TaskID   string `json:"task_id"`
+		Status   string `json:"status"`
+		ExitCode *int   `json:"exit_code,omitempty"`
+		Output   string `json:"output"`
+	}{task.id, status, exit, text})
+	return &mcp.CallToolResult{IsError: err != nil, Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}}}
+}
+
+var semanticNoMatchCommand = regexp.MustCompile(`(?i)^\s*(?:rg|grep|diff|test|git[\t ]+grep)(?:\s|$)`)
 
 func taskOutput(task *codingTask) (string, bool, error) {
 	if task.err != nil {
 		return "", false, task.err
 	}
-	semanticExit := task.result.ExitCode == 1 && regexp.MustCompile(`(?i)^\s*(rg|grep|diff|test)(?:\s|$)`).MatchString(task.command) && !strings.ContainsAny(task.command, "\n;|&")
+	// Restrict no-match handling to recognizable standalone commands. A compound
+	// command's final failure may belong to another operation.
+	semanticExit := task.result.ExitCode == 1 && semanticNoMatchCommand.MatchString(task.command) && !strings.ContainsAny(task.command, "\r\n;|&")
 	if task.result.ExitCode != 0 && !semanticExit {
 		text, truncated, err := failureOutput(task)
 		if err != nil {
@@ -89,9 +231,7 @@ func taskSnapshot(path string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		for !utf8.Valid(preview) && len(preview) > 0 {
-			preview = preview[:len(preview)-1]
-		}
+		preview = []byte(strings.ToValidUTF8(string(preview), "\uFFFD"))
 		if i := strings.LastIndexByte(string(preview), '\n'); i > len(preview)/2 {
 			preview = preview[:i]
 		}
@@ -107,7 +247,7 @@ func taskSnapshot(path string) (string, error) {
 	if len(b) == 0 {
 		return "(Bash completed with no output)", nil
 	}
-	return string(b), nil
+	return strings.ToValidUTF8(string(b), "\uFFFD"), nil
 }
 
 func failureOutput(task *codingTask) (string, bool, error) {
@@ -161,6 +301,7 @@ func (s *codingSession) closeTasks() {
 		task.stopOnce.Do(func() { close(task.stop) })
 		<-task.done
 		_ = os.Remove(task.cwdPath)
+		_ = os.Remove(task.scriptPath)
 		_ = os.Remove(task.outputPath)
 	}
 	for _, path := range artifacts {
@@ -189,15 +330,18 @@ func bashToolDescription(wire string) string {
 	shellHeader := "Executes a shell command and returns its output."
 	shellNote := ""
 	if runtime.GOOS == "windows" {
-		shellHeader = "Executes a shell command in PowerShell 7 (pwsh.exe) on Windows and returns its output."
-		shellNote = "\n- Use PowerShell syntax (e.g., `@' ... '@ | python -` instead of POSIX `<< 'EOF'`, `;` instead of `&&`). Do NOT wrap commands in `powershell -Command`."
+		shellHeader = "Executes a shell command in PowerShell or Git Bash on Windows and returns its output."
+		shellNote = "\n- For shell=\"powershell\", use PowerShell syntax (e.g., `@' ... '@ | python -`). Do NOT wrap commands in `powershell -Command`."
+		shellNote += "\n- Set shell=\"bash\" for Git Bash: POSIX heredocs, pipes, ssh, and /e/path syntax. Set shell=\"powershell\" for PowerShell. Default is PowerShell unless LRMCP_SHELL is set. Git Bash is discovered from Git for Windows or LRMCP_GIT_BASH; the Windows WSL bash.exe is not used."
+		shellNote += "\n- Git Bash runs as a non-login shell with UTF-8 locale; installed Windows OpenSSH is preferred while other Git/MSYS tools remain available."
 	}
 	return fmt.Sprintf(`%s%s
 
 - Working directory persists between foreground calls, but prefer absolute paths when unambiguous. Shell state (env vars, functions) does not persist; each call runs in a fresh shell initialized from the session working directory.
+- cwd optionally selects a working directory for this command without a cd prefix (use native absolute paths, e.g. E:/code/project). On foreground success the final directory becomes the session working directory.
 - IMPORTANT: Avoid using this tool to run find, grep, cat, head, tail, sed, awk, or echo commands, unless explicitly instructed or after you have verified that a dedicated tool cannot accomplish your task. Instead, use the appropriate dedicated tool (Read, Edit, Write, Glob, Grep) as this will provide a much better experience.
 - timeout is in milliseconds: default %d, max 600000 for a foreground command. Commands exceeding the foreground timeout automatically move to the background and return a task_id and output file path.
-- run_in_background runs the command detached and returns a task_id and output file path that you can inspect with Read or TaskOutput. No & needed.
+- run_in_background runs the command detached and returns a task_id and output file path. Use TaskOutput to inspect progress or wait for completion; do not poll with Start-Sleep plus Get-Content. No & needed.
 
 # Git
 - Interactive flags (-i, e.g. git rebase -i, git add -i) are not supported in this environment.
@@ -211,7 +355,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 		return m.codingState(sid)
 	}
 	bash := tool("Bash", "Execute command", bashToolDescription(wire), true, false, false, true)
-	output := tool("TaskOutput", "Read task output", "Read or wait for a background task started in this session.", true, false, true, false)
+	output := tool("TaskOutput", "Read task output", "Read or wait for a background task started in this session. Returns task_id, status (running/completed/failed), output, and exit_code when completed. block=true waits, block=false snapshots progress.", true, false, true, false)
 	stop := tool("TaskStop", "Stop task", "Stop a background task started in this session.", true, false, false, true)
 	return []toolSpec{
 		{name: "Bash", register: func(server *mcp.Server) {
@@ -229,7 +373,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 				if timeout == 0 {
 					timeout = defaultBashTimeoutMS(wire)
 				}
-				program, args, err := shellCommand(in.Command)
+				program, args, err := shellCommand(in.Command, in.Shell)
 				if err != nil {
 					return codingResult("", err), nil, nil
 				}
@@ -254,7 +398,13 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 				cwdPath := cwdFile.Name()
 				cwdFile.Close()
 				os.Remove(cwdPath)
-				task := &codingTask{id: shortTaskID(), outputPath: file.Name(), cwdPath: cwdPath, command: in.Command, done: make(chan struct{}), stop: make(chan struct{})}
+				args, scriptPath, err := shellScriptFile(args, dir)
+				if err != nil {
+					file.Close()
+					os.Remove(file.Name())
+					return codingResult("", err), nil, nil
+				}
+				task := &codingTask{id: shortTaskID(), outputPath: file.Name(), cwdPath: cwdPath, scriptPath: scriptPath, command: in.Command, done: make(chan struct{}), stop: make(chan struct{})}
 				s := get(ctx, req)
 				s.mu.Lock()
 				if s.closed {
@@ -262,9 +412,20 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 					file.Close()
 					os.Remove(file.Name())
 					os.Remove(cwdPath)
+					os.Remove(scriptPath)
 					return codingResult("", errors.New("session is closed")), nil, nil
 				}
 				cwd := s.cwd
+				if in.CWD != "" {
+					cwd, err = s.path(in.CWD)
+					if err != nil {
+						s.mu.Unlock()
+						file.Close()
+						os.Remove(file.Name())
+						os.Remove(scriptPath)
+						return codingResult("", err), nil, nil
+					}
+				}
 				s.tasks[task.id] = task
 				s.mu.Unlock()
 				startedAt := time.Now()
@@ -279,7 +440,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 					Program:        program,
 					Args:           args,
 					Directory:      cwd,
-					Environment:    map[string]string{"LRMCP_CWD_CAPTURE": cwdPath, "NO_COLOR": "1"},
+					Environment:    shellEnvironment(cwdPath, scriptPath),
 					Output:         file,
 					YieldTimeMS:    yieldMS,
 					TimeoutSeconds: 86400,
@@ -290,6 +451,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 					close(task.done)
 					os.Remove(file.Name())
 					os.Remove(cwdPath)
+					os.Remove(scriptPath)
 					s.mu.Lock()
 					delete(s.tasks, task.id)
 					s.mu.Unlock()
@@ -297,12 +459,14 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 				}
 				if !res.Running {
 					_ = file.Close()
+					_ = os.Remove(scriptPath)
 					task.result = res
 					close(task.done)
 				} else {
 					go func() {
 						defer close(task.done)
 						defer file.Close()
+						defer os.Remove(scriptPath)
 						stopping := false
 						for {
 							select {
@@ -346,7 +510,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 						select {
 						case <-task.done:
 						case <-timer.C:
-							return codingResult(fmt.Sprintf("Command did not complete within its %ds timeout and was moved to the background (ID: %s). Output file: %s. Use Read or TaskOutput to inspect progress, or TaskStop to terminate.", max(1, (timeout+500)/1000), task.id, task.outputPath), nil), nil, nil
+							return codingResult(fmt.Sprintf("Command did not complete within its %ds timeout and was moved to the background (ID: %s). Output file: %s. Use TaskOutput to inspect progress or wait for completion, or TaskStop to terminate.", max(1, (timeout+500)/1000), task.id, task.outputPath), nil), nil, nil
 						case <-ctx.Done():
 							task.stopOnce.Do(func() { close(task.stop) })
 							return codingResult("", ctx.Err()), nil, nil
@@ -358,7 +522,11 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 							if info, e := os.Stat(p); e == nil && info.IsDir() {
 								s.mu.Lock()
 								s.cwd = p
+								err := s.saveDirectory()
 								s.mu.Unlock()
+								if err != nil {
+									return codingResult("", err), nil, nil
+								}
 							}
 						}
 					}
@@ -385,7 +553,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 					}
 					return codingResult(text, nil), nil, nil
 				}
-				return codingResult(fmt.Sprintf("Command is running in background (ID: %s). Output file: %s. Use Read or TaskOutput to inspect progress, or TaskStop to terminate.", task.id, task.outputPath), nil), nil, nil
+				return codingResult(fmt.Sprintf("Command is running in background (ID: %s). Output file: %s. Use TaskOutput to inspect progress or wait for completion, or TaskStop to terminate.", task.id, task.outputPath), nil), nil, nil
 			})
 		}},
 		{name: "TaskOutput", readOnly: true, register: func(server *mcp.Server) {
@@ -416,19 +584,11 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 					}
 				}
 				select {
-					case <-task.done:
-						os.Remove(task.cwdPath)
-						text, _, e := taskOutput(task)
-						if e != nil {
-						if text == "" {
-							text = e.Error()
-						}
-						return &mcp.CallToolResult{IsError: true, Content: []mcp.Content{&mcp.TextContent{Text: text}}}, nil, nil
-					}
-					return codingResult(text, nil), nil, nil
+				case <-task.done:
+					os.Remove(task.cwdPath)
+					return taskOutputResult(task, true), nil, nil
 				default:
-					text, e := taskSnapshot(task.outputPath)
-					return codingResult(text, e), nil, nil
+					return taskOutputResult(task, false), nil, nil
 				}
 			})
 		}},

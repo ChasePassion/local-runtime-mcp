@@ -1,333 +1,156 @@
 <div align="center">
 
-# Local Runtime MCP (`lrmcp`)
+# Local Runtime MCP — Coding Agent Edition (`lrmcp`)
 
-**One single-binary daemon for local & cloud MCP clients — stateful concurrent JS orchestration, native browser-level Chrome DevTools (CDP + `Tracing.start`), atomic OS control, and Windows UI Automation through a compact core of `run` / `wait` / `session` primitives, plus an additional coding layer.**
+**Turn any general-purpose Chat client (Gemini / ChatGPT / Claude) into a full-featured local Coding Agent through a single-binary Go MCP daemon, while preserving upstream's native browser-root CDP and Windows UIA capabilities.**
 
-> **Public branch.** This is [ChasePassion's](https://github.com/ChasePassion) public branch of
-> [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp).
-> It keeps the upstream runtime and adds ZCode-style coding tools
-> (`Read`, `Write`, `Edit`, `ApplyPatch`, `Bash`, `TaskOutput`, `TaskStop`, `Glob`, `Grep`, `Skill`).
-> Upstream remains the reference implementation.
+> **Attribution & Fork Notice**: This repository is **not** a from-scratch original project. It is a Coding Agent-focused public fork of **[hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)** (GNU AGPL v3.0 only), maintained by [ChasePassion](https://github.com/ChasePassion). Its Coding Agent harness design, tool contracts, and prompt conventions are adapted from **[zai-org/ZCode](https://github.com/zai-org/ZCode)** (Apache License 2.0). Upstream remains the reference implementation for the core runtime, browser CDP, and desktop automation engines.
 
 [![Repository](https://img.shields.io/badge/repo-ChasePassion%2Flocal--runtime--mcp-blue?style=flat-square)](https://github.com/ChasePassion/local-runtime-mcp)
 [![Upstream](https://img.shields.io/badge/upstream-hicancan%2Flocal--runtime--mcp-555?style=flat-square)](https://github.com/hicancan/local-runtime-mcp)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-blue?style=flat-square)](LICENSE)
 [![Go](https://img.shields.io/badge/Go-1.27-00ADD8?style=flat-square&logo=go&logoColor=white)](go.mod)
-[![Rust](https://img.shields.io/badge/Rust-Windows%20UIA-DEA584?style=flat-square&logo=rust&logoColor=black)](native/computer-windows)
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555?style=flat-square)](#installation)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-555?style=flat-square)](#build-and-test)
 
 **English** · [简体中文](README.zh-CN.md)
 
-[Why `lrmcp`](#why-lrmcp) · [Coding Tools](#coding-tools-in-this-branch) · [Architecture](#architecture) · [Core Primitives](#core-primitives-and-additional-tools) · [Quick Start](#quick-start) · [Remote Tunnels](#remote-tunnels--oauth) · [Web & App MCP](#web-mcp--app-mcp-compilation) · [Activity Studio](#activity-studio--audit) · [Security](#security-privacy-and-license)
+[Why This Fork](#why-this-fork) · [Key Changes](#key-changes-over-upstream) · [Tool Catalog](#tool-catalog) · [Quick Start](#quick-start) · [Build & Test](#build-and-test) · [License & Security](#security-privacy-and-license) · [References](#references-and-acknowledgments)
 
 </div>
 
 ---
 
-## Why `lrmcp`
+## Why This Fork
 
-Most MCP setups scatter 30+ flat single-step tools across separate per-IDE Node/Python subprocesses: every click, file read, and network check costs an LLM round-trip, dumps megabytes of raw DOM into context, and re-prompts your browser for remote debugging every time a client restarts.
+Frontier models excel inside dedicated coding agents (such as ZCode or Claude Code), yet often underperform when connected to a local machine through generic script-style MCP servers due to **Harness mismatch**:
 
-`lrmcp` collapses the entire stack into **one portable, zero-dependency Go binary** (`~33 MB`, embedded Rust Windows UIA worker + SQLite WAL/FTS5 audit engine + local Activity Studio) and a compact core of **`run` / `wait` / `session` primitives**, with additional coding tools:
+- Forcing the model to wrap every file read or small edit in JavaScript strings introduces double-escaping bugs and high cognitive overhead;
+- Wrapping source code inside `json.Marshal` payloads (with Go's default HTML escaping `\u003c`/`\u003e` and noisy telemetry fields) degrades code comprehension and wastes context tokens;
+- Missing server-side `readFileState`, tolerant edit matching, Windows CRLF/GBK round-trip fidelity, `.gitignore`-aware search, persistent `cwd`, and output budgeting causes frequent retry loops.
 
-| Capability | Traditional Flat MCP / `chrome-devtools-mcp` | `lrmcp` (v18) |
+This fork keeps upstream `lrmcp`'s **single-binary daemon, shared browser-root CDP, Rust Windows UIA, SQLite audit Studio, and hot-plug tunnels**, and rebuilds the model-facing MCP harness into a first-class Coding Agent layer.
+
+---
+
+## Key Changes Over Upstream
+
+1. **ZCode-Style First-Class Coding Tools**
+   - Exposes `Read`, `Write`, `Edit`, `ApplyPatch`, `Bash`, `TaskOutput`, `TaskStop`, `Glob`, `Grep`, and `Skill` with ZCode-aligned descriptions, MCP `ServerOptions.Instructions`, and clean plain-text outputs (native `ImageContent` for images).
+2. **Reliable File Read/Edit/Patch Loop (`internal/filesystem/`)**
+   - **Encoding & line-ending fidelity**: Automatically detects UTF-8, UTF-8-BOM, UTF-16LE, and GB18030; presents LF logical text to the model and writes back atomically in the original encoding and LF/CRLF style.
+   - **Server-side `readFileState` guard**: Replaces manual 64-char SHA-256 copy-paste with automatic read-before-edit and stale-file checks, plus unchanged-range `Read` deduplication.
+   - **8-stage conservative edit matcher**: Falls back in order (`exact` → `quote_normalized` → `line_number_prefix_stripped` → `escape_normalized` → `unicode_escape_normalized` → `line_trimmed` → `indentation_flexible` → `block_anchor`) while strictly rejecting ambiguous matches.
+   - **Transactional `ApplyPatch`**: Supports `*** Begin Patch` / `Add File` / `Update File` / `Move to` / `Delete File` with full pre-verification before writing any file.
+3. **Windows- and Cloud-Gateway-Friendly Shell (`internal/mcpserver/coding_shell.go`)**
+   - Runs PowerShell 7 (`pwsh.exe`) on Windows with UTF-8 output, `NO_COLOR=1`, and `$PSStyle.OutputRendering = 'PlainText'` (eliminating ANSI escape noise), while clearly documenting PowerShell syntax in the tool description.
+   - Tracks persistent `cwd` across foreground calls and returns short commands synchronously without extra polling latency.
+   - **15s auto-backgrounding on remote wires**: On `http` / `openai` / `cloudflare` wires, foreground `Bash` defaults to `15000ms` (keeping `120000ms` on `local`) and automatically moves longer commands to the background with a `task_id` and output log path—preventing 20s cloud MCP gateway timeouts.
+4. **Output Budgeting & Context Protection (`internal/mcpserver/result_budget.go`)**
+   - Successful outputs over `30KB` spill to `~/.lrmcp/artifacts/` and return a compact `<persisted-output>` 2KB preview plus file path.
+   - Failed command outputs preserve the first 5,000 + last 5,000 characters inline and retain the full log path (`Full output saved to: <path>`) when truncated.
+   - Caps single `Read` responses at `100KB`, appends truncation/total counts on `Glob`/`Grep`, and spills truncated `run` outputs (> 256KB) to disk with `output_path`.
+5. **Local Skills & ZCode Upstream MCP Bridge**
+   - **`Skill` tool**: Scans `~/.agents/skills`, lists available skills inline in the tool description, loads `SKILL.md` on demand, and expands `${CLAUDE_SKILL_DIR}` / `${ZCODE_SKILL_DIR}`.
+   - **ZCode MCP passthrough**: Reads enabled `mcp.servers` from `~/.zcode/cli/config.json` (`stdio` / `http` / `sse`) asynchronously at daemon startup and exposes them directly as `mcp__<server>__<tool>`.
+6. **Slimmed `run` Escape Hatch**
+   - Preserves upstream's Goja JS VM, browser-root CDP, and Windows UIA under `run`/`wait`/`session`, while removing `fs.*`/`proc.*` prompts from `run`'s description, disabling HTML escaping in JSON serialization, and keeping verbose `sub_ops` in SQLite `/ui` audit rather than model context.
+
+---
+
+## Tool Catalog
+
+| Category | Tools | Purpose |
 | --- | --- | --- |
-| **Tool surface** | 25–40 flat tools; large schemas & serial round-trips | **Core `run` / `wait` / `session` primitives** for multi-domain concurrency + **additional ZCode-style coding tools** in this branch (see [Coding Tools](#coding-tools-in-this-branch)) + owner-approved site/app protocols |
-| **Concurrency & state** | 1 step per turn; intermediate data bloats LLM context | **Persistent per-session JS VM** (`Promise.allSettled`, AST top-level persistence, REPL auto-return) — filter in memory, return only answers |
-| **Browser & DevTools** | Per-client `npx`/Node subprocess; re-prompts on reconnect; extension `chrome.debugger` banner conflicts | **One shared browser-root CDP WebSocket** (`DevToolsActivePort`): approve once, share across every local & cloud client. Full DevTools + **browser-process `Tracing.start`** + Web Performance API + **-77.8% AX incremental diff** |
-| **Companion extension** | Heavy debugger scheduler | **Slim zero-`debugger` extension (~800L TS)** strictly for Web Bridge, owner `L` approval panel, and native `tabGroups` |
-| **OS + Desktop + Cloud** | Browser-only, local stdio only | Native `proc` (pipe/PTY), SHA-256 atomic `fs`, `img`, Rust Windows WGC + UIA `desktop`, plus hot-plug **OpenAI & Cloudflare Tunnels** |
-| **Governance & telemetry** | No cross-client audit; orphan browser tabs | Embedded **SQLite WAL + FTS5 audit**, local `/ui` Activity Studio, `session(done)` auto-closes temp tabs, **zero external telemetry** |
+| **Files & Editing** | `Read`, `Write`, `Edit`, `ApplyPatch` | `cat -n` reads, native images, 8-stage matcher, multi-file transactional patches |
+| **Shell & Tasks** | `Bash`, `TaskOutput`, `TaskStop` | Persistent `cwd`, UTF-8 plain-text `pwsh`, 15s remote auto-backgrounding |
+| **Search** | `Glob`, `Grep` | `fd` / `rg`-backed `.gitignore`-aware search with Go fallback |
+| **Skills & Ecosystem** | `Skill`, `mcp__<server>__<tool>` | Reuse `~/.agents/skills` and `~/.zcode/cli/config.json` MCP servers |
+| **Browser / Desktop / JS** | `run`, `wait`, `session` | Upstream browser-root CDP, Windows UIA, stateful JS orchestration, tab cleanup |
 
----
-
-## Coding Tools in This Branch
-
-This branch adds a ZCode-style coding layer alongside the `run` / `wait` / `session` primitives:
-
-- `Read`, `Write`, `Edit`, `ApplyPatch` — file reading and precise edits
-- `Bash`, `TaskOutput`, `TaskStop` — shell commands and background tasks
-- `Glob`, `Grep` — file and content search
-- `Skill` — load a local skill
-
-The core primitives remain the best choice for multi-domain concurrency; the coding tools are a convenience layer for file-centric work.
-
-Most of these tools wrap the existing filesystem and process services; `Skill` reads local skill definitions. Exact limits and timeouts are documented in each tool's description.
-
-The `run` primitive remains available for browser, desktop, process, filesystem, and image work. When upstream MCP servers are configured, their tools are exposed as `mcp__<server>__<tool>`.
-
----
-
-## Architecture
-
-One detached user-session daemon owns the OS runtime (`127.0.0.1:9317`), the native browser-level CDP connections (`Edge`/`Chrome` `DevToolsActivePort`), the loopback extension bridge (`127.0.0.1:9315`), and hot-pluggable remote wires (`127.0.0.1:9316`). Closing any IDE never drops the daemon or your browser session.
-
-```mermaid
-flowchart TB
-    subgraph Callers["1. Unified Clients (Same Protocol · Distinct Wires & Grants)"]
-        Local["Local Clients<br/>IDE / CLI / WSL<br/>stateless stdio proxy → :9317"]
-        Cloud["Cloud Clients<br/>ChatGPT / Gemini / Remote<br/>hot-plug OpenAI & Cloudflare → :9316"]
-        Scoped["Scoped Apps & Owner<br/>Named Bearer Tokens · Local /ui"]
-    end
-
-    subgraph Runtime["2. Single Detached Daemon (lrmcp)  ⇄  Slim Extension"]
-        direction LR
-        subgraph Daemon["lrmcp Go Single Binary (User-Session Resident)"]
-            MCP["Core Primitives<br/>run · wait · session<br/>+ Coding Tools<br/>+ Optional capability_propose<br/>+ Approved Web / App MCP Tools"]
-            VM["Stateful Concurrent JS VM (Goja AST)<br/>Cross-turn variables · Promise.allSettled<br/>Strict snake_case · help() · Web globals"]
-            CDP["Native Browser-Root CDP Engine<br/>Single shared WS · Zero-race open<br/>AX Diff · Network · CSS · Tracing.start"]
-            GOV["Governance & Audit<br/>SQLite WAL + FTS5 · /ui Studio<br/>Auto tab cleanup · Read-only grants"]
-            MCP --> VM
-            VM --> CDP
-            VM -. telemetry .-> GOV
-        end
-        Ext["Slim Extension (~800L TS · Zero debugger)<br/>1. Web Bridge (:9315 zero-secret page calls)<br/>2. Owner L Approval Panel<br/>3. Native Tab Groups"]
-        Daemon <-->|":9315 loopback WS+HTTP"| Ext
-    end
-
-    subgraph World["3. Symmetric Capability Worlds (Explore → Compile → Reuse)"]
-        OS["OS & Desktop World<br/>Explore: proc · fs · desktop (Rust UIA) · img<br/>Compiled: App MCP (capabilities/&lt;app&gt;/)"]
-        Browser["Real Chromium Profiles (Your Active Logins)<br/>Explore + DevTools: Direct CDP (9222/57419)<br/>Compiled: Web MCP (capabilities/&lt;site&gt;/)"]
-    end
-
-    Local --> MCP
-    Cloud --> MCP
-    Scoped --> MCP
-    VM -->|"Native Go + Rust UIA"| OS
-    CDP ==>|"Direct browser-root CDP WS (approve once)"| Browser
-    Browser -. "Web Bridge (page → local / cross-site)" .-> Ext
-```
-
----
-
-## Core Primitives and Additional Tools
-
-| Primitive | Purpose |
-| --- | --- |
-| **`run(title, code, done_title?, yield_ms?, max_output_bytes?, session_id?, files?)`** | Execute async JavaScript in this session's persistent VM with full concurrent access to `proc`, `fs`, `browser`, `desktop`, `img`, `caps`, `emitImage`, `print`, `sleep`, `help()`, and Web globals (`URL`, `URLSearchParams`, `atob`, `btoa`, `setTimeout`, embedded-`tzdata` `Intl.DateTimeFormat` & `Date.toLocale*String`). Top-level `let`/`const`/`var`/`function`/`class` persist across turns; bare final expressions auto-return in `cell.value`. |
-| **`wait(cell_id, yield_ms?, terminate?)`** | Collect incremental output/images or cancel any long-running cell cleanly. |
-| **`session(action='start'\|'update'\|'done', ...)`** | Optional for single-shot read-only queries (call `run` directly). For multi-step or browser tasks, opens a named thread in `/ui` and automatically reclaims temporary browser tabs on `done` (unless marked via `tab.markHandoff()`). |
-| **`capability_propose(name, definition, script)`** | Only exposed when the capability catalog is enabled. Distill a repeatable website workflow explored via `run` into a deterministic Web MCP tool proposal for owner review in the extension's `L` panel. |
-
-This branch also adds the coding tools listed above.
-
-### One Turn, Multi-Domain Concurrency
-
-```js
-// Executed inside a single `run` call — zero extra LLM round-trips:
-const [tab, cfg, ver] = await Promise.all([
-  browser.open("https://example.com", { active: false }),
-  fs.read("D:\\Dev\\local-runtime-mcp\\config.example.yaml", { start_line: 1, end_line: 25 }),
-  proc.run("lrmcp", ["version"]),
-]);
-
-const [snap, css, reqs] = await Promise.all([
-  tab.snapshot({ diff: true }),                                  // incremental AX diff
-  tab.css("a"),                                                  // auto DOM init + computed & matched rules
-  tab.network({ resource_types: ["document", "fetch", "xhr"] }), // main Document captured from byte 0
-]);
-
-// Bare final expression auto-returns directly in cell.value:
-({
-  title: tab.title,
-  version: ver.stdout.trim(),
-  configLines: cfg.end_line,
-  docStatus: reqs[0]?.status,
-  linkColor: css.computed.color,
-  axLines: snap.text.split("\n").length,
-})
-```
-
-<details>
-<summary><strong>Full Built-in JS SDK Reference (also available live inside <code>run</code> via <code>help(topic?)</code>)</strong></summary>
-
-All SDK options use strict `snake_case` with `DisallowUnknownFields` — mismatches fail fast with the exact signature and are recorded in `sub_ops` and `sub_op_errors`.
-
-- **`proc`** — Native OS processes & PTYs (bypassing shell escaping when passing `(program, args)`):
-  - `proc.run(program, args?, { cwd?, env?, stdin?, keep_stdin_open?, timeout_seconds?, max_output_bytes?, max_output_tokens?, yield_time_ms?, io_mode?: "pipe"|"pty", columns?, rows? })`
-  - `proc.run({ cmd, shell?: "pwsh"|"cmd"|"bash"|"sh", cwd?, env?, ... })`
-  - `proc.continue({ session_id, output_cursor?, stdin?, close_stdin?, terminate?, yield_time_ms? })` · `proc.kill(session_id)`
-- **`fs`** — Path-locked atomic filesystem with optimistic SHA-256 concurrency control:
-  - `fs.list(path, { max_depth?, include_hidden?, max_entries? }?)`
-  - `fs.stat(path, { with_sha256? }?)`
-  - `fs.read(path, { start_line?, end_line?, line_count?, max_bytes?, with_sha256? }?)` (1-based inclusive)
-  - `fs.write(path, content, { mode?: "create"|"replace", expected_sha256?, create_parents? }?)`
-  - `fs.patch(path, [{ before?, old, new, after? }], expected_sha256)`
-  - `fs.search(path, query, { regex?, case_sensitive?, include_hidden?, max_results? }?)`
-- **`browser` & `TabHandle`** — Native browser-level CDP (auto-discovers Edge/Chrome `DevToolsActivePort`):
-  - `browser.status()` · `browser.connect(browser_id?)` · `browser.tabs(browser_id? | { browser_id?, include_workers? }?)`
-  - `browser.open(url, { browser_id?, active?, control_id?, session_name?, group? }?)` (creates `about:blank` → attaches & enables domains → `Page.navigate` → awaits load)
-  - `browser.tab(id)` · `browser.cdp(method, params?, browser_id?)` · `browser.cleanup()`
-  - `browser.traceStart({ browser_id?, tab_id?, reload?, ignore_cache?, categories? }?)` · `browser.traceStop(file_path?, browser_id?)` (streams lossless raw trace via `IO.read` + reads exact kernel Web Performance API metrics: `ttfb_ms`, `fcp_ms`, `lcp_ms`, `dcl_ms`, `load_ms`, `cls`)
-  - `tab.goto(url)` · `reload()` · `back()` · `forward()` · `close()` · `markHandoff()`
-  - `tab.snapshot({ diff?: true, max_elements?, max_text? }?)` · `tab.screenshot({ full_page?, clip_x?, clip_y?, clip_width?, clip_height? }?)` · `tab.eval(jsOrFn, ...args)` · `tab.cdp(method, params?)`
-  - Semantic locators with auto-wait: `tab.getByRole(role, nameOrOpts?)` · `getByText` · `getByLabel` · `getByPlaceholder` · `locator(css)` → `.click()` / `.doubleClick()` / `.hover()` / `.fill(t)` / `.type(t)` / `.press(k)` / `.select(o)` / `.check(b)` / `.uploadFiles(paths)` / `.waitFor({ timeout_ms? })` / `.nth(i)`
-  - DevTools: `tab.network({ resource_types?, url_contains?, include_preserved?, failed_only?, limit? }?)` · `tab.networkBody(request_id)` · `tab.console({ levels?, limit? }?)` · `tab.emulate({ width?, height?, mobile?, cpu_throttling_rate?, network_preset?, color_scheme?, reduced_motion?, forced_colors?, user_agent?, geolocation?, extra_headers? })` · `tab.css(selectorOrLoc)` · `tab.heapSnapshot(file_path?)` · `tab.logpoint(url, line, expr, col?)` · `tab.screencastStart(opts?)` · `tab.screencastStop()`
-- **`desktop`** — Embedded Rust Windows Graphics Capture (even for covered windows) + UI Automation (zero focus stealing for observation/semantic actions; physical input borrows a revocable token with a clickable bottom-of-screen Stop pill):
-  - `desktop.targets({ pid?, title?, process? }?)` · `desktop.state(opts?)` · `desktop.wait(opts)` · `desktop.action(act)` · `desktop.control("status"|"acquire"|"release", opts?)`
-- **`img` & `emitImage`** — `img.read(path, { max_bytes?, max_pixels?, crop_x?, crop_y?, crop_width?, crop_height?, max_width?, max_height? }?)` · `emitImage(imgOrShotOrPath, label?)` returns native MCP `ImageContent`.
-- **`caps` & Web Globals** — `caps.list()` · `caps.call(name, args?, browser_id?, tab_id?)` · `print(...)` · `sleep(ms)` · `setTimeout` / `clearTimeout` · `URL` / `URLSearchParams` · `atob` / `btoa` · `Intl.DateTimeFormat` / `Date.toLocale*String` (embedded IANA `tzdata`) · `help(topic?)`.
-
-</details>
+See [docs/coding-agent-harness-design.md](docs/coding-agent-harness-design.md) for the full architecture specification.
 
 ---
 
 ## Quick Start
 
-### 1. Install & Initialize
-
-This branch has no packaged release yet. [Build from source](#build-and-test) into its own portable folder:
+### 1. Initialize Daemon & Optional Browser Extension
 
 ```powershell
-# 1. Initialize local plane (127.0.0.1:9317) so all clients share one detached daemon
+# 1. Initialize local plane (127.0.0.1:9317)
 ./lrmcp.exe setup local
 
-# 2. Initialize slim browser extension (127.0.0.1:9315) for Web Bridge, L panel & Tab Groups
+# 2. (Optional) Initialize slim browser extension (127.0.0.1:9315)
 ./lrmcp.exe setup browser
 ```
 
-### 2. Enable Native Browser Debugging (Once per Browser)
+### 2. Connect Local or Cloud MCP Clients
 
-- Open `edge://inspect` (Edge) or `chrome://inspect/#remote-debugging` (Chrome) and toggle **Remote debugging** on.
-- Load the extracted `browser-extension` directory unpacked in `edge://extensions` / `chrome://extensions` (no `"debugger"` permission required).
-- On the first CDP connection, click **Allow** once in your browser's native confirmation dialog. Every local and cloud client attached to `lrmcp` reuses that single authenticated WebSocket until the browser or daemon restarts.
-
-### 3. Connect Any Local MCP Client
+**Local stdio client (IDE / CLI)**:
 
 ```json
 {
   "mcpServers": {
     "lrmcp": {
-      "command": "D:\\Dev\\local-runtime-mcp\\lrmcp.exe",
+      "command": "E:\\code\\local-runtime-mcp-runtime\\lrmcp.exe",
       "args": ["serve", "--transport", "stdio", "--agent", "my-client"]
     }
   }
 }
 ```
 
-The first `stdio` client automatically spawns the detached daemon if not yet running and attaches as a thin proxy.
-
----
-
-## Remote Tunnels & OAuth
-
-Plug and unplug remote wires onto the live daemon with **zero restarts** and **zero disruption** to local clients or active browser sessions:
+**Cloud Chat client (Gemini / ChatGPT via tunnel)**:
 
 ```powershell
-# Hot-plug OpenAI Secure MCP Tunnel (optional auto-expiry lease)
-./lrmcp.exe tunnel up openai --ttl 2h
-
-# Hot-plug Cloudflare Tunnel + public loopback HTTP (127.0.0.1:9316)
+Start-Process ./lrmcp.exe -ArgumentList "daemon" -WindowStyle Hidden
 ./lrmcp.exe tunnel up cloudflare
-
-# Restrict any remote wire to strict read-only (enforced inside JS SDK) live
-./lrmcp.exe grant remote openai --read-only
-
-# Unplug one or all remote wires (external attack surface drops to 0)
-./lrmcp.exe tunnel down all
+./lrmcp.exe status
 ```
 
-<details>
-<summary><strong>OAuth, Named Remote Tokens & Configuration Reference</strong></summary>
+See [docs/connections.md](docs/connections.md) for full connection and environment variable details.
 
-Copy `config.example.yaml` to `local-runtime-mcp.yaml` beside `lrmcp` (precedence: **CLI flags > `LOCAL_RUNTIME_MCP_*` env > YAML > defaults**):
-
-```powershell
-# Register an OAuth client (e.g. Gemini / ChatGPT connector) with exact redirect URI
-./lrmcp.exe setup oauth --client-name gemini --redirect-uri "https://<callback-host>/<path>"
-./lrmcp.exe setup oauth --client-name gemini --show
-
-# Mint an independent named Bearer token (coexists with OAuth on :9316)
-./lrmcp.exe setup remote-token --id worker-1 --read-only
-
-# Register a scoped local native app token
-./lrmcp.exe setup client --id my-app
-```
-
-| Environment Variable | YAML Field |
-| --- | --- |
-| `LOCAL_RUNTIME_MCP_LOCAL_LISTEN` / `_LOCAL_TOKEN` | `local.listen` / `local.token` |
-| `LOCAL_RUNTIME_MCP_BROWSER_LISTEN` / `_BROWSER_TOKEN` | `browser.listen` / `browser.token` |
-| `LOCAL_RUNTIME_MCP_OPENAI_TUNNEL_ID` / `_API_KEY` | `openai.tunnel_id` / `openai.api_key` |
-| `LOCAL_RUNTIME_MCP_HTTP_LISTEN` / `_PUBLIC_HOST` / `_AUTH` / `_BEARER_TOKEN` | `http.*` |
-| `LOCAL_RUNTIME_MCP_OAUTH_OWNER_TOKEN` | `http.oauth.owner_token` |
-| `LOCAL_RUNTIME_MCP_CLOUDFLARE_TUNNEL_TOKEN` / `_CLOUDFLARED` | `cloudflare.tunnel_token` / `cloudflare.binary` |
-| `LOCAL_RUNTIME_MCP_CLIENT_TOKEN_<ID>` / `_REMOTE_TOKEN_<ID>` | `grants.clients` / `grants.remote.tokens` |
-
-See [docs/connections.md](docs/connections.md) for step-by-step OpenAI, Cloudflare, and OAuth walkthroughs.
-
-</details>
-
----
-
-## Web MCP & App MCP Compilation
-
-`lrmcp` turns expensive exploratory browsing into versioned, deterministic site and app protocols:
-
-1. **Explore** any website using `run` (`tab.snapshot`, `tab.network`, `tab.eval`).
-2. **Propose** a reusable typed function via `capability_propose(name, definition, script)` when the capability catalog is enabled.
-3. **Approve** the exact JavaScript in the browser extension's **`L` panel** — it persists under `capabilities/<site>/` (Web MCP) or `capabilities/<app>/` (App MCP), hot-reloads immediately, executes over native CDP with strict origin & JSON-Schema verification, and can be consumed both by MCP clients (`caps.call(...)` or direct tool call) and by owner-authorized web pages via the zero-secret **Web Bridge** (`:9315`).
-
----
-
-## Activity Studio & Audit
-
-Every call is recorded into an embedded pure-Go **SQLite WAL + FTS5** database (`lrmcp-audit.db`) with dual-state `title` → `done_title` summaries, per-operation `sub_ops` timings/errors, and automatic 15-minute idle session decay.
+### 3. Local Activity Studio & Audit
 
 ```powershell
-# Open local-only Activity Studio (http://127.0.0.1:9317/ui/)
 ./lrmcp.exe ui
-
-# Three-layer CLI drill-down
 ./lrmcp.exe audit list --limit 10
-./lrmcp.exe audit events --session <ID> --compact
-./lrmcp.exe audit show <EVENT_ID>
-./lrmcp.exe audit search "example.com" --compact
 ./lrmcp.exe audit tail
 ```
 
 ---
 
-## Installation & Build
+## Build and Test
 
-| Platform | Process, Filesystem, Image | Browser CDP + DevTools | Desktop UIA |
-| --- | --- | --- | --- |
-| **Windows amd64** | Full | Chromium 120+ (`DevToolsActivePort`) + Slim Extension | Embedded Rust WGC + UIA |
-| **Linux amd64 / arm64** | Full | Chromium 120+ (`DevToolsActivePort`) + Slim Extension | Reports platform unavailability |
-
-<details>
-<summary><strong>Build & Test From Source (Go 1.27 · Node.js 24 · Rust 1.96)</strong></summary>
+Requires Go 1.27+ (Node.js 24 and Rust 1.96 if rebuilding the browser extension or Windows UIA worker):
 
 ```powershell
-# 1. Build & test slim browser extension (also syncs internal/version/version.go)
-Push-Location browser-extension
-npm ci && npm run build && npm test
-Pop-Location
-
-# 2. (Windows) Build embedded Rust UIA worker — required on a fresh clone and after native/ changes
-./scripts/build-native.ps1
-
-# 3. Test & build single portable binary
-go test -count=1 ./...
-go vet ./...
+go test -count=1 ./internal/filesystem/... ./internal/mcpserver/... ./internal/jsrt/...
 go build -trimpath -ldflags="-s -w" -o lrmcp.exe ./cmd/lrmcp
 ```
 
-</details>
+For a fresh clone needing native Windows UIA or browser extension artifacts:
+
+```powershell
+Push-Location browser-extension; npm ci; npm run build; Pop-Location
+./scripts/build-native.ps1
+```
 
 ---
 
 ## Security, Privacy, and License
 
-- Authenticated clients operate under the OS account running `lrmcp`; `127.0.0.1:9317` (local plane) and `127.0.0.1:9315` (extension bridge) strictly reject non-loopback hosts, foreign origins, and proxy headers.
-- Remote wires obey per-wire `grants.remote` boundaries (including SDK-enforced read-only mode), and OAuth grant persistence stores SHA-256 digests only (`lrmcp-oauth-grants.json`, zero plaintext tokens on disk).
-- **Zero telemetry or phone-home** — everything stays on your machine unless you explicitly plug in a tunnel.
-- See [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-- Licensed under [GNU AGPL v3.0 only](LICENSE).
+- Authenticated clients execute with the privileges of the OS account running `lrmcp`. Local (`127.0.0.1:9317`) and extension (`127.0.0.1:9315`) listeners strictly reject non-loopback hosts.
+- Remote wires enforce `grants.remote` policies (including `--read-only`, which blocks file writes, shell execution, and upstream MCP calls server-side).
+- **Zero telemetry** — everything stays on your machine unless you explicitly plug in a tunnel. See [SECURITY.md](SECURITY.md), [PRIVACY.md](PRIVACY.md), and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+- Licensed under **[GNU Affero General Public License v3.0 only (AGPL-3.0-only)](LICENSE)**, inherited from upstream. Derivative works and network-accessible modified deployments must remain under AGPL-3.0 with original copyright notices, license text, and modification notices intact.
 
-## Branch and Upstream
+---
 
-- This branch: [ChasePassion/local-runtime-mcp](https://github.com/ChasePassion/local-runtime-mcp)
-- Upstream: [hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)
-- License: GNU AGPL v3.0 only. Upstream copyright notices and attribution are retained.
+## References and Acknowledgments
+
+This fork builds directly on the following open-source projects:
+
+1. **[hicancan/local-runtime-mcp](https://github.com/hicancan/local-runtime-mcp)** (`AGPL-3.0-only`)  
+   Upstream runtime foundation providing the single-binary Go daemon, Goja JS VM, native browser-root CDP engine, Rust Windows UIA worker, SQLite WAL/FTS5 audit Studio, and hot-pluggable remote tunnels.
+2. **[zai-org/ZCode](https://github.com/zai-org/ZCode)** (`Apache-2.0`)  
+   Primary reference for the Coding Agent harness design, including its `apps/zcode-cli` system prompt contract, first-class coding tool interfaces (`Read`/`Write`/`Edit`/`ApplyPatch`/`Bash`/`Glob`/`Grep`/`Skill`), 8-stage conservative edit matching, persistent `cwd` capture, encoding/line-ending fidelity, 30KB artifact persistence, failure head/tail truncation, and `mcp__<server>__<tool>` passthrough conventions.
+3. **This Fork**: [ChasePassion/local-runtime-mcp](https://github.com/ChasePassion/local-runtime-mcp) (`AGPL-3.0-only`)

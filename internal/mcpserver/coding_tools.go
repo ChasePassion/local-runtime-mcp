@@ -1,10 +1,10 @@
 package mcpserver
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"github.com/hicancan/local-runtime-mcp/internal/audit"
 	"mime"
 	"os"
 	"path/filepath"
@@ -17,10 +17,9 @@ import (
 )
 
 type codingRecord struct {
-	raw               []byte
-	format            filesystem.TextFormat
-	offset, limit     int
-	partial, readView bool
+	raw     []byte
+	format  filesystem.TextFormat
+	partial bool
 }
 type codingSession struct {
 	mu             sync.Mutex
@@ -30,6 +29,10 @@ type codingSession struct {
 	injected       map[string]bool
 	artifacts      []string
 	closed         bool
+	todos          []todoItem
+	id             string
+	store          *audit.Store
+	restoreErr     error
 }
 
 func (m *Managed) releaseCodingSession(id string) {
@@ -49,7 +52,8 @@ func (m *Managed) codingState(id string) *codingSession {
 		return s
 	}
 	cwd, _ := os.Getwd()
-	s := &codingSession{cwd: cwd, files: make(map[string]codingRecord), tasks: make(map[string]*codingTask), injected: make(map[string]bool)}
+	s := &codingSession{id: id, store: m.checkpoints, cwd: cwd, files: make(map[string]codingRecord), tasks: make(map[string]*codingTask), injected: make(map[string]bool)}
+	s.restoreDirectory()
 	m.codingSessions[id] = s
 	return s
 }
@@ -136,6 +140,13 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{MIMEType: typ, Data: b}}}, nil, nil
 				}
 				text, format, e := filesystem.DecodeCodingText(b)
+				lossy := false
+				if e != nil && isTaskArtifact(p) {
+					// Logs may mix legacy output with UTF-8 or end mid-codepoint.
+					// This is a display-only recovery; never authorize an overwrite.
+					text = strings.ReplaceAll(strings.ToValidUTF8(string(b), "\uFFFD"), "\r\n", "\n")
+					lossy, e = true, nil
+				}
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
@@ -148,10 +159,6 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					limit = 2000
 				}
 				key := codingKey(p)
-				old, ok := s.files[key]
-				if ok && old.readView && old.offset == offset && old.limit == limit && bytes.Equal(old.raw, b) {
-					return codingResult("Wasted call — file unchanged since your last Read. Refer to that earlier tool_result instead.", nil), nil, nil
-				}
 				lines := strings.Split(text, "\n")
 				if strings.HasSuffix(text, "\n") {
 					lines = lines[:len(lines)-1]
@@ -160,7 +167,7 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					lines = nil
 				}
 				var out strings.Builder
-				partial := false
+				partial := lossy
 				if len(lines) == 0 {
 					out.WriteString("<system-reminder>Warning: the file exists but the contents are empty.</system-reminder>")
 				} else if offset > len(lines) {
@@ -175,9 +182,15 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 						out.WriteString(line)
 					}
 				}
-				s.files[key] = codingRecord{raw: append([]byte{}, b...), format: format, offset: offset, limit: limit, partial: partial, readView: true}
+				if e = s.rememberFile(key, codingRecord{raw: append([]byte{}, b...), format: format, partial: partial}); e != nil {
+					return codingResult("", e), nil, nil
+				}
 				if partial {
-					out.WriteString("\n<system-reminder>Output truncated; read a smaller range before editing.</system-reminder>")
+					if lossy {
+						out.WriteString("\n<system-reminder>Task log contained invalid encoding; replacement characters mark undecodable bytes. This read cannot be used to overwrite the file.</system-reminder>")
+					} else {
+						out.WriteString("\n<system-reminder>Output truncated; read a smaller range before editing.</system-reminder>")
+					}
 				}
 				return codingResult(out.String(), nil), nil, nil
 			})
@@ -195,7 +208,10 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					return codingResult("", e), nil, nil
 				}
 				key := codingKey(p)
-				rec, read := s.files[key]
+				rec, read, e := s.fileRecord(key)
+				if e != nil {
+					return codingResult("", e), nil, nil
+				}
 				_, e = os.Lstat(p)
 				exists := e == nil
 				if e != nil && !os.IsNotExist(e) {
@@ -222,7 +238,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
-				s.files[key] = codingRecord{raw: append([]byte{}, data...), format: f}
+				if e = s.rememberFile(key, codingRecord{raw: append([]byte{}, data...), format: f}); e != nil {
+					return codingResult("", e), nil, nil
+				}
 				if !exists {
 					return codingResult("File created successfully at: "+p+" (file state is current in your context — no need to Read it back)", nil), nil, nil
 				}
@@ -241,7 +259,10 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
-				rec, ok := s.files[codingKey(p)]
+				rec, ok, e := s.fileRecord(codingKey(p))
+				if e != nil {
+					return codingResult("", e), nil, nil
+				}
 				if !ok || rec.partial {
 					return codingResult("", errors.New("File has not been read yet. Read it first before writing to it.")), nil, nil
 				}
@@ -265,8 +286,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					return codingResult("", e), nil, nil
 				}
 				rec.raw = append([]byte{}, data...)
-				rec.readView = false
-				s.files[codingKey(p)] = rec
+				if e = s.rememberFile(codingKey(p), rec); e != nil {
+					return codingResult("", e), nil, nil
+				}
 				recordEditAudit(ctx, text, strings.ReplaceAll(in.New, "\r\n", "\n"), match)
 				if in.ReplaceAll {
 					return codingResult("The file "+p+" has been updated. All occurrences were successfully replaced. (file state is current in your context — no need to Read it back)", nil), nil, nil
@@ -275,4 +297,22 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 			})
 		}},
 	}
+}
+
+// Limit lossy decoding to task logs created under the runtime's artifact root.
+func isTaskArtifact(path string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	root, err := filepath.EvalSymlinks(filepath.Join(home, ".lrmcp", "artifacts", "tasks"))
+	if err != nil {
+		return false
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil || codingKey(filepath.Dir(resolved)) != codingKey(root) {
+		return false
+	}
+	base := filepath.Base(resolved)
+	return strings.HasPrefix(base, "task-") && strings.HasSuffix(base, ".txt")
 }

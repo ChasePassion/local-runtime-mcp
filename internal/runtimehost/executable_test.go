@@ -71,10 +71,57 @@ func TestExecutableStdio(t *testing.T) {
 	t.Cleanup(func() {
 		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer stopCancel()
+		var daemon *os.Process
+		if runtime.GOOS == "windows" {
+			statusCmd := exec.CommandContext(stopCtx, executable, "status")
+			statusCmd.Dir = workDir
+			statusCmd.Env = cleanEnv
+			if data, err := statusCmd.Output(); err == nil {
+				var status struct {
+					Daemon struct {
+						PID int `json:"pid"`
+					} `json:"daemon"`
+				}
+				if json.Unmarshal(data, &status) == nil && status.Daemon.PID > 0 {
+					daemon, _ = os.FindProcess(status.Daemon.PID)
+				}
+			}
+		}
 		cmd := exec.CommandContext(stopCtx, executable, "stop")
 		cmd.Dir = workDir
 		cmd.Env = cleanEnv
 		_ = cmd.Run()
+		if daemon != nil {
+			done := make(chan struct{})
+			go func() { _, _ = daemon.Wait(); close(done) }()
+			select {
+			case <-done:
+			case <-stopCtx.Done():
+				t.Error("test daemon did not exit before directory cleanup")
+			}
+		}
+		// Native worker shutdown can briefly outlive the daemon on Windows.
+		// Only retry cleanup of this test's own directory inside the temp root.
+		tempRoot := os.Getenv("GOTMPDIR")
+		if tempRoot == "" {
+			tempRoot = os.TempDir()
+		}
+		rel, err := filepath.Rel(tempRoot, workDir)
+		if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			t.Error("test directory is outside temporary root")
+			return
+		}
+		for {
+			if err := os.RemoveAll(workDir); err == nil {
+				break
+			}
+			select {
+			case <-stopCtx.Done():
+				t.Error("temporary test directory remained locked")
+				return
+			case <-time.After(25 * time.Millisecond):
+			}
+		}
 	})
 
 	command := exec.Command(executable, "serve", "--transport", "stdio")
@@ -97,8 +144,8 @@ func TestExecutableStdio(t *testing.T) {
 		t.Fatalf("unexpected executable identity: %+v", identity)
 	}
 	catalog, err := session.ListTools(ctx, nil)
-	if err != nil || len(catalog.Tools) != 12 {
-		t.Fatalf("expected 3 core primitives (run, wait, session), got %+v err=%v", catalog, err)
+	if err != nil || len(catalog.Tools) != 14 {
+		t.Fatalf("expected 14 coding/runtime tools including TodoWrite, got %+v err=%v", catalog, err)
 	}
 
 	call := func(name string, arguments any, output any) *mcp.CallToolResult {
@@ -196,18 +243,81 @@ func TestExecutableStdio(t *testing.T) {
 	if started.SessionID == "" {
 		t.Fatal("session identifier missing")
 	}
+	call("TodoWrite", map[string]any{"todos": []map[string]any{{"content": "Verify compiled coding tools", "status": "in_progress"}}}, nil)
+	call("Bash", map[string]any{"shell": "bash", "cwd": project, "command": "git grep --no-index lrmcp_unmatched_fixture -- value.go"}, nil)
+	if runtime.GOOS == "windows" {
+		native := filepath.Join(os.Getenv("SystemRoot"), "System32", "OpenSSH", "ssh.exe")
+		if _, err := os.Stat(native); err == nil {
+			call("Bash", map[string]any{"shell": "bash", "command": `cygpath -w "$(command -v ssh)" > ssh-path.txt`}, nil)
+			data, err := os.ReadFile(filepath.Join(project, "ssh-path.txt"))
+			if err != nil || !strings.EqualFold(filepath.Clean(strings.TrimSpace(string(data))), filepath.Clean(native)) {
+				t.Fatalf("compiled Bash selected wrong SSH: %q %v", data, err)
+			}
+		}
+	}
+	call("Bash", map[string]any{"shell": "bash", "cwd": project, "command": strings.Repeat("# long shell script\n", 5000) + "printf 'git-bash-ok' > git-bash.marker"}, nil)
+	if data, err := os.ReadFile(filepath.Join(project, "git-bash.marker")); err != nil || string(data) != "git-bash-ok" {
+		t.Fatalf("compiled Bash shell/cwd failed: %q %v", data, err)
+	}
 	call("Glob", map[string]any{"pattern": "**/*.go"}, nil)
 	call("Grep", map[string]any{"pattern": "Value", "path": "."}, nil)
 	call("Read", map[string]any{"file_path": "value.go"}, nil)
 	call("Edit", map[string]any{"file_path": "value.go", "old_string": "return 1", "new_string": "return 2"}, nil)
 	call("ApplyPatch", map[string]any{"patch_text": "*** Begin Patch\n*** Update File: value_test.go\n@@\n-func TestValue(t *testing.T) { if Value() != 1 { t.FailNow() }; if err := os.WriteFile(\"verified.marker\", []byte{1}, 0600); err != nil { t.Fatal(err) } }\n+func TestValue(t *testing.T) { if Value() != 2 { t.FailNow() }; if err := os.WriteFile(\"verified.marker\", []byte{1}, 0600); err != nil { t.Fatal(err) } }\n*** End Patch"}, nil)
-	call("Bash", map[string]any{"command": "go test ./...", "timeout": 30000}, nil)
+	call("Bash", map[string]any{"command": strings.Repeat("# long shell script\n", 5000) + "go test ./...", "timeout": 30000}, nil)
 	if _, err := os.Stat(filepath.Join(project, "verified.marker")); err != nil {
 		t.Fatalf("test did not complete: %v", err)
 	}
+	// Reopen the real daemon/database and resume this logical task without Read.
+	var oldDaemon *os.Process
+	if runtime.GOOS == "windows" {
+		statusCmd := exec.CommandContext(ctx, executable, "status")
+		statusCmd.Dir = workDir
+		statusCmd.Env = cleanEnv
+		data, err := statusCmd.Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var status struct {
+			Daemon struct {
+				PID int `json:"pid"`
+			} `json:"daemon"`
+		}
+		if err = json.Unmarshal(data, &status); err != nil || status.Daemon.PID == 0 {
+			t.Fatalf("missing daemon identity: %v", err)
+		}
+		oldDaemon, err = os.FindProcess(status.Daemon.PID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	stopCmd := exec.CommandContext(ctx, executable, "stop")
+	stopCmd.Dir = workDir
+	stopCmd.Env = cleanEnv
+	if out, err := stopCmd.CombinedOutput(); err != nil {
+		t.Fatalf("stop for restart: %v %s", err, out)
+	}
+	if oldDaemon != nil {
+		if _, err := oldDaemon.Wait(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reconnect := exec.Command(executable, "serve", "--transport", "stdio")
+	reconnect.Dir = workDir
+	reconnect.Env = cleanEnv
+	reconnect.Stderr = &diagnostics
+	session, err = mcp.NewClient(&mcp.Implementation{Name: "release-smoke", Version: "1"}, nil).Connect(ctx, &mcp.CommandTransport{Command: reconnect, TerminateDuration: 5 * time.Second}, nil)
+	if err != nil {
+		t.Fatalf("reconnect daemon: %v", err)
+	}
+	call("session", map[string]any{"action": "start", "session_id": started.SessionID}, nil)
+	call("Edit", map[string]any{"file_path": "value.go", "old_string": "return 2", "new_string": "return 3"}, nil)
 	call("session", map[string]any{"action": "done"}, nil)
 	data, err := os.ReadFile(filepath.Join(project, "value.go"))
-	if err != nil || !bytes.Contains(data, []byte("return 2")) {
+	if err != nil || !bytes.Contains(data, []byte("return 3")) {
 		t.Fatalf("edited file incorrect: %v", err)
 	}
 	auditCmd := exec.CommandContext(ctx, executable, "audit", "events", "--session", started.SessionID)

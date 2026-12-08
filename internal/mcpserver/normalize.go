@@ -6,11 +6,12 @@ import (
 	"strings"
 )
 
-// normalizeCodingArguments accepts common scalar type drift without weakening
-// validation of unrecognized keys or malformed values.
+// normalizeCodingArguments accepts known sandbox aliases and scalar type drift
+// without weakening validation of unrecognized keys or malformed values.
 func normalizeCodingArguments(name string, raw []byte) []byte {
 	fields := map[string]string{}
 	switch name {
+	case "Write":
 	case "Read":
 		fields = map[string]string{"offset": "int", "limit": "int"}
 	case "Edit":
@@ -29,6 +30,33 @@ func normalizeCodingArguments(name string, raw []byte) []byte {
 		return raw
 	}
 	changed := false
+	if name == "Write" {
+		for alias, canonical := range map[string]string{"TargetFile": "file_path", "Content": "content"} {
+			value, ok := object[alias]
+			if !ok {
+				continue
+			}
+			if existing, exists := object[canonical]; exists {
+				var a, b string
+				if json.Unmarshal(existing, &a) != nil || json.Unmarshal(value, &b) != nil || a != b {
+					// Leave conflicting aliases for strict schema rejection.
+					continue
+				}
+			} else {
+				object[canonical] = value
+			}
+			delete(object, alias)
+			changed = true
+		}
+		// Sandbox metadata has no equivalent in Write; the tool's existing
+		// read-before-overwrite contract still applies.
+		for _, key := range []string{"Description", "Overwrite"} {
+			if _, ok := object[key]; ok {
+				delete(object, key)
+				changed = true
+			}
+		}
+	}
 	for key, kind := range fields {
 		value, ok := object[key]
 		if !ok {

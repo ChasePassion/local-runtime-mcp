@@ -75,7 +75,7 @@ func TestMultiIngressHostSharesSessionsAndSurvivesPrivateClosure(t *testing.T) {
 			t.Fatalf("unexpected shared Server identity: %+v", identity)
 		}
 		catalog, err := session.ListTools(ctx, nil)
-		if err != nil || len(catalog.Tools) != 12 {
+		if err != nil || len(catalog.Tools) != 14 {
 			t.Fatalf("unexpected remote catalog: %+v err=%v", catalog, err)
 		}
 	}

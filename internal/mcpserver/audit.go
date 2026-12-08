@@ -60,9 +60,9 @@ func (m *Managed) getActiveTask(baseKey string) string {
 	return m.activeTasks[baseKey]
 }
 
-func (m *Managed) setActiveTask(baseKey, taskSID string) {
+func (m *Managed) setActiveTask(baseKey, taskSID string) error {
 	if m == nil || baseKey == "" || taskSID == "" {
-		return
+		return nil
 	}
 	m.taskMu.Lock()
 	if m.activeTasks == nil {
@@ -79,7 +79,9 @@ func (m *Managed) setActiveTask(baseKey, taskSID string) {
 			delete(m.activeTasks, oldest)
 		}
 	}
+	err := m.saveActiveTasksLocked()
 	m.taskMu.Unlock()
+	return err
 }
 
 func (m *Managed) clearActiveTask(keyOrTaskSID string) {
@@ -102,6 +104,7 @@ func (m *Managed) clearActiveTask(keyOrTaskSID string) {
 		}
 		m.taskOrder = kept
 	}
+	_ = m.saveActiveTasksLocked()
 	m.taskMu.Unlock()
 }
 
@@ -159,12 +162,16 @@ func sessionToolSpec(m *Managed, store *audit.Store, defaultWire string) toolSpe
 						sid = wire + ":" + explicitSID
 					}
 					if baseKey != "" && action != "done" {
-						m.setActiveTask(baseKey, sid)
+						if err := m.setActiveTask(baseKey, sid); err != nil {
+							return nil, sessionOutput{}, err
+						}
 					}
 				} else if action == "start" {
 					sid = wire + ":task-" + shortTaskID()
 					if baseKey != "" {
-						m.setActiveTask(baseKey, sid)
+						if err := m.setActiveTask(baseKey, sid); err != nil {
+							return nil, sessionOutput{}, err
+						}
 					}
 				}
 				workspaceContext := ""
@@ -173,7 +180,11 @@ func sessionToolSpec(m *Managed, store *audit.Store, defaultWire string) toolSpe
 					state.mu.Lock()
 					state.cwd = workspace
 					state.workspace = workspace
+					err := state.saveDirectory()
 					state.mu.Unlock()
+					if err != nil {
+						return nil, sessionOutput{}, err
+					}
 					workspaceContext = workspaceReminder(state, workspace, true)
 				}
 
@@ -204,9 +215,20 @@ func sessionToolSpec(m *Managed, store *audit.Store, defaultWire string) toolSpe
 					if state != nil {
 						state.closeTasks()
 					}
+					if m.checkpoints != nil {
+						if err := m.checkpoints.ClearCheckpoints("coding:" + sid); err != nil {
+							return nil, sessionOutput{}, err
+						}
+					}
 					m.clearActiveTask(sid)
 					if baseKey != "" {
 						m.clearActiveTask(baseKey)
+					}
+					m.taskMu.RLock()
+					checkpointErr := m.checkpointErr
+					m.taskMu.RUnlock()
+					if checkpointErr != nil {
+						return nil, sessionOutput{}, checkpointErr
 					}
 					n := 0
 					if m.runtime != nil {
@@ -349,6 +371,25 @@ func (m *Managed) installMiddleware(store *audit.Store, defaultWire string) {
 				ss = s
 			}
 			sid, aid, clientName, wire, _ := resolveCaller(ctx, m, ss, defaultWire, "")
+			switch toolName {
+			case "Read", "Write", "Edit", "ApplyPatch", "session":
+				m.taskMu.RLock()
+				checkpointErr := m.checkpointErr
+				m.taskMu.RUnlock()
+				if checkpointErr != nil {
+					return codingResult("", fmt.Errorf("restore session checkpoint: %w", checkpointErr)), nil
+				}
+				cs := m.codingState(sid)
+				cs.mu.Lock()
+				if cs.restoreErr != nil {
+					cs.restoreDirectory()
+				}
+				restoreErr := cs.restoreErr
+				cs.mu.Unlock()
+				if restoreErr != nil {
+					return codingResult("", fmt.Errorf("restore working directory: %w", restoreErr)), nil
+				}
+			}
 
 			if meta.Policy != nil {
 				ro, dest, known := m.toolHints(toolName)

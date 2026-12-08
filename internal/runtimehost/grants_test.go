@@ -207,7 +207,7 @@ func TestRemoteGrantsLiveFilterAndExtensionTunnelControls(t *testing.T) {
 	t.Cleanup(func() { _ = session.Close() })
 
 	full, err := session.ListTools(ctx, nil)
-	if err != nil || len(full.Tools) != 12 {
+	if err != nil || len(full.Tools) != 14 {
 		t.Fatalf("unexpected remote tool catalog: %d (%v)", len(full.Tools), err)
 	}
 
@@ -216,7 +216,7 @@ func TestRemoteGrantsLiveFilterAndExtensionTunnelControls(t *testing.T) {
 		t.Fatal(err)
 	}
 	ro, err := session.ListTools(ctx, nil)
-	if err != nil || len(ro.Tools) != 7 {
+	if err != nil || len(ro.Tools) != 9 {
 		t.Fatalf("unexpected read-only tool catalog: %d (%v)", len(ro.Tools), err)
 	}
 	for _, tool := range ro.Tools {

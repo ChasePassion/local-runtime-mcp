@@ -133,8 +133,8 @@ func TestFileCapabilityIsDiscoverableAndCallableThroughRealMCP(t *testing.T) {
 			found = registered
 		}
 	}
-	// The 3 core primitives (run, wait, session), capability_propose, and the 1 file capability = 5 tools.
-	if found == nil || len(listed.Tools) != 14 || found.Title != "Read an example page" || !found.Annotations.ReadOnlyHint || !*found.Annotations.OpenWorldHint {
+	// The 14 coding/runtime tools plus this file capability.
+	if found == nil || len(listed.Tools) != 15 || found.Title != "Read an example page" || !found.Annotations.ReadOnlyHint || !*found.Annotations.OpenWorldHint {
 		t.Fatal("file capability was not registered alongside the existing tools")
 	}
 	// The actual advertised schema, including the routing envelope, must retain

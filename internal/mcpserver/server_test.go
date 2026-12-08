@@ -130,7 +130,7 @@ func TestCodingToolCatalog(t *testing.T) {
 		"capability_propose": true,
 		"Read":               true, "Write": true, "Edit": true, "Glob": true, "Grep": true,
 		"Bash": true, "TaskOutput": true, "TaskStop": true,
-		"ApplyPatch": true,
+		"ApplyPatch": true, "TodoWrite": true,
 	}
 	if len(listed.Tools) != len(want) {
 		names := make([]string, len(listed.Tools))

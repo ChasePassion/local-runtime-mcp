@@ -43,19 +43,25 @@ If verification fails, re-read the relevant range and provide more exact context
 					mark = "A"
 				case "delete":
 					mark = "D"
-					delete(s.files, codingKey(change.Path))
+					if err := s.forgetFile(codingKey(change.Path)); err != nil {
+						return codingResult("", err), nil, nil
+					}
 				case "update":
 					mark = "M"
 				case "move":
 					mark = "M"
-					delete(s.files, codingKey(change.Path))
+					if err := s.forgetFile(codingKey(change.Path)); err != nil {
+						return codingResult("", err), nil, nil
+					}
 				}
 				path := change.Path
 				if change.Move != "" {
 					path = change.Move
 				}
 				if change.Kind != "delete" {
-					s.files[codingKey(path)] = codingRecord{raw: append([]byte{}, change.Data...), format: change.Format}
+					if err := s.rememberFile(codingKey(path), codingRecord{raw: append([]byte{}, change.Data...), format: change.Format}); err != nil {
+						return codingResult("", err), nil, nil
+					}
 				}
 				out.WriteString("\n" + mark + " " + path)
 			}

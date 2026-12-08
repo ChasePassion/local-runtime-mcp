@@ -37,6 +37,7 @@ func TestShellCWDAndBackgroundTask(t *testing.T) {
 	callOK(t, s, "Bash", map[string]any{"command": command, "run_in_background": true})
 	managed.codingMu.Lock()
 	var taskID string
+	var scriptPath string
 	for _, state := range managed.codingSessions {
 		state.mu.Lock()
 		for id, task := range state.tasks {
@@ -44,6 +45,7 @@ func TestShellCWDAndBackgroundTask(t *testing.T) {
 			case <-task.done:
 			default:
 				taskID = id
+				scriptPath = task.scriptPath
 			}
 		}
 		state.mu.Unlock()
@@ -53,6 +55,9 @@ func TestShellCWDAndBackgroundTask(t *testing.T) {
 		t.Fatal("background task missing")
 	}
 	callOK(t, s, "TaskStop", map[string]any{"task_id": taskID})
+	if _, err := os.Stat(scriptPath); !os.IsNotExist(err) {
+		t.Fatalf("stopped script not removed: %v", err)
+	}
 }
 
 func TestTaskOutputBoundsLargeStreams(t *testing.T) {

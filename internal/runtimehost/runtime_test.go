@@ -61,7 +61,7 @@ func TestConcurrentClientsShareHostButNotResponseIdentity(t *testing.T) {
 	}
 	_ = a.Close()
 	tools, err := b.ListTools(ctx, nil)
-	if err != nil || len(tools.Tools) != 12 {
+	if err != nil || len(tools.Tools) != 14 {
 		t.Fatalf("remaining client: count=%v err=%v", tools, err)
 	}
 }

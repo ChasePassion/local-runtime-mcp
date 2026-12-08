@@ -7,6 +7,19 @@
 
 ---
 
+## 2026-12-07：执行能力增量
+
+- 文件读取状态按会话和规范化路径增量保存到现有 `lrmcp-audit.db` 的 `runtime_checkpoints` 表，包括原始字节、编码、换行和部分读取标志；工作目录、workspace 和对话到任务的映射同步保存。重启后按需恢复，`Read` / `Write` / `Edit` / `ApplyPatch` 均更新快照；外部修改仍按原始字节检测。`session(action='done')` 清除对应状态。HTTP 同一调用身份自动恢复；stdio 新连接可用之前返回的 `session_id` 恢复逻辑任务。首次启用前仅在旧进程内存中的读取状态无法追溯补回。JS VM、后台进程和 Todo 不在本轮持久化范围内。
+
+- `Bash` 支持 `shell: "bash"`（Windows 使用 Git for Windows）及 `shell: "powershell"`。Windows 默认仍为 PowerShell；可通过运行时环境变量 `LRMCP_SHELL=bash` 改变默认值，或用 `LRMCP_GIT_BASH` 指定 `bash.exe`。Git Bash 支持 heredoc、管道及 `/e/path`；成功后的工作目录用 Windows 原生路径保存。
+- Bash 临时脚本使用非 login 模式 `--noprofile --norc script.sh`，不执行 logout 清屏钩子，默认 `TERM=dumb`、`NO_COLOR=1`。Windows Git Bash 使用 UTF-8 locale，并在启动脚本内部优先选择已安装的 Windows 原生 OpenSSH，保留 Git/MSYS 和继承的其他工具路径。独立 `git grep` 的退出码 1 按无匹配处理，真实退出码仍保留；复合命令和其他失败码不受此规则影响。
+- `Bash.cwd` 接受原生绝对路径（如 `E:/code/project`）或相对会话路径，避免重复拼接 `cd`。成功的前台命令会更新会话目录；后台命令不改变前台目录。
+- Shell 脚本统一写入临时 `.ps1` / `.sh` 文件，启动参数只传路径，避免长脚本触发 Windows 启动命令行长度限制。PowerShell 使用带 BOM 的 UTF-8 以兼容 Windows PowerShell 5.1；前台完成、后台结束或停止以及启动失败时清理临时脚本，不占用脚本内子命令的标准输入。
+- `TodoWrite` 在当前会话内存中维护计划，纯文本回显。`todos` 整表替换，`[]` 清空，省略参数读取。条目兼容 `content`、`status`、`activeForm`、`priority`。会话结束后释放，不作为执行其他工具的前置条件。
+- `TaskOutput` 返回 JSON 文本，含 `task_id`、`status`、`output`；任务完成时含 `exit_code`。仍运行且没有输出时，`output` 为空。失败仍使用 MCP `isError` 标志。
+- `Read` 每次返回请求的内容，不再用 “Wasted call” 替代重复读取结果，支持模型丢失上下文后的重新获取。
+- 上述工具继续走现有 MCP 审计链；新增 Todo 更新、Shell/cwd 参数和任务生命周期结果均可从现有审计记录核对。
+
 ## 1. 问题根因与定位重构
 
 ### 1.1 为什么同一个强模型在 ZCode 里很强、接 `lrmcp` 却表现很差？

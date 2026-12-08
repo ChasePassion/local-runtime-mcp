@@ -250,6 +250,12 @@ func ftsExcerpt(s string) string {
 
 func migrate(db *sql.DB, onDisk bool) error {
 	const baseSchema = `
+CREATE TABLE IF NOT EXISTS runtime_checkpoints (
+	namespace TEXT NOT NULL,
+	key TEXT NOT NULL,
+	value BLOB NOT NULL,
+	PRIMARY KEY(namespace, key)
+);
 CREATE TABLE IF NOT EXISTS sessions (
 	id TEXT PRIMARY KEY,
 	agent_id TEXT NOT NULL,
