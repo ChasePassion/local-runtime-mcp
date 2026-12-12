@@ -739,6 +739,7 @@ Usage:
   lrmcp tunnel status
   lrmcp grant remote <openai|http> [--read-only] [--tool NAME]
   lrmcp ui [--no-open]                               Open local Sovereign Activity & Audit Studio
+  lrmcp audit performance [--since 24h] [--client ID]  Summarize execution and transport metrics
   lrmcp audit list [--limit N]                       List audited sessions
   lrmcp audit events [--session ID] [--compact]      List recorded tool calls & notes
   lrmcp audit show <event_id>                        Inspect one full audit event by ID

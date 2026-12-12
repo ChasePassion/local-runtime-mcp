@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -157,12 +158,14 @@ type inFlightMeta struct {
 // Store owns the embedded SQLite WAL database, optional blob directory, and
 // real-time subscriber hub.
 type Store struct {
-	cpMu    sync.RWMutex
-	cp      map[[2]string][]byte
-	writer  batchWriter
-	db      *sql.DB
-	dbPath  string
-	blobDir string
+	repeats         repeatIndex
+	active, dropped atomic.Int64
+	cpMu            sync.RWMutex
+	cp              map[[2]string][]byte
+	writer          batchWriter
+	db              *sql.DB
+	dbPath          string
+	blobDir         string
 
 	inFlightMu sync.Mutex
 	inFlight   map[int64]inFlightMeta
@@ -263,6 +266,11 @@ func ftsExcerpt(s string) string {
 
 func migrate(db *sql.DB, onDisk bool) error {
 	const baseSchema = `
+CREATE TABLE IF NOT EXISTS runtime_observations (
+ id INTEGER PRIMARY KEY, at_ms INTEGER NOT NULL, kind TEXT NOT NULL, trace_id TEXT NOT NULL, detail TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS obs_time ON runtime_observations(at_ms);
+CREATE INDEX IF NOT EXISTS obs_trace ON runtime_observations(trace_id);
 CREATE TABLE IF NOT EXISTS runtime_checkpoints (
 	namespace TEXT NOT NULL,
 	key TEXT NOT NULL,
@@ -1379,10 +1387,14 @@ func (s *Store) pruneLoop() {
 	case <-s.stopPrune:
 		return
 	}
+	sample := time.NewTicker(30 * time.Second)
+	defer sample.Stop()
 	ticker := time.NewTicker(6 * time.Hour)
 	defer ticker.Stop()
 	for {
 		select {
+		case <-sample.C:
+			s.sample()
 		case <-ticker.C:
 			_, _, _ = s.Prune()
 		case <-s.stopPrune:
@@ -1403,6 +1415,10 @@ func (s *Store) Prune() (deletedEvents int64, deletedBlobs int, err error) {
 	cutoff := time.Now().Add(-maxEventAge).UnixMilli()
 	tx, err := s.db.Begin()
 	if err != nil {
+		return 0, 0, err
+	}
+	if _, err = tx.Exec("DELETE FROM runtime_observations WHERE at_ms < ? OR id <= (SELECT id FROM runtime_observations ORDER BY id DESC LIMIT 1 OFFSET 100000)", time.Now().Add(-14*24*time.Hour).UnixMilli()); err != nil {
+		tx.Rollback()
 		return 0, 0, err
 	}
 	res1, err := tx.Exec(`DELETE FROM events WHERE created_at < ?`, cutoff)

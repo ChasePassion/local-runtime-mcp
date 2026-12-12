@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"crypto/subtle"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -36,6 +35,7 @@ type RemoteTokenAuth struct {
 }
 
 type HTTPConfig struct {
+	Audit         *audit.Store
 	Listen        string
 	BearerToken   string
 	PublicHost    string
@@ -200,36 +200,32 @@ func NewHTTP(server *mcp.Server, cfg HTTPConfig) (*HTTPServer, error) {
 			sessionID = reqWire + ":" + hsid
 		}
 		ctx := audit.WithCallMeta(request.Context(), audit.CallMeta{
-			Wire:      reqWire,
-			AgentID:   agentID,
-			SessionID: sessionID,
-			ReadOnly:  tokenReadOnly,
-			Policy:    tokenPolicy,
+			RequestDone: request.Context().Done(),
+			Wire:        reqWire,
+			AgentID:     agentID,
+			SessionID:   sessionID,
+			ReadOnly:    tokenReadOnly,
+			Policy:      tokenPolicy,
 		})
+		audit.Field(ctx, "client", agentID)
+		audit.Field(ctx, "wire", reqWire)
 		target := mcpHandler
 		// The SDK drops notifications on JSON-only responses. Select SSE only
 		// for callers requesting progress and advertising event-stream support.
-		if request.Method == http.MethodPost && strings.Contains(request.Header.Get("Accept"), "text/event-stream") {
+		if request.Method == http.MethodPost && (cfg.Audit != nil || acceptsEvents(request)) {
 			body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 32<<20))
 			if err != nil {
 				http.Error(writer, err.Error(), http.StatusRequestEntityTooLarge)
 				return
 			}
 			request.Body = io.NopCloser(bytes.NewReader(body))
-			var call struct {
-				Params struct {
-					Meta struct {
-						Token any `json:"progressToken"`
-					} `json:"_meta"`
-				} `json:"params"`
-			}
-			if bytes.Contains(body, []byte("progressToken")) && json.Unmarshal(body, &call) == nil && call.Params.Meta.Token != nil {
+			if inspectRPC(ctx, body) && acceptsEvents(request) {
 				target = progressHandler
 			}
 		}
 		target.ServeHTTP(writer, request.WithContext(ctx))
 	})
-	return newLoopbackHTTP(cfg.Listen, handler)
+	return newLoopbackHTTP(cfg.Listen, observeHTTP(cfg.Audit, handler))
 }
 
 func matchRemoteToken(tokens []RemoteTokenAuth, provided string) (RemoteTokenAuth, bool) {

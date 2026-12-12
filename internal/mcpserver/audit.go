@@ -365,12 +365,36 @@ func (m *Managed) installMiddleware(store *audit.Store, defaultWire string) {
 				return next(ctx, method, req)
 			}
 			toolName := rawParams.Name
+			if audit.TraceID(ctx) == "" && store != nil {
+				ctx = audit.WithTrace(ctx, shortTaskID())
+				defer store.FinishTrace(ctx, "tool")
+			}
+			defer store.BeginCall(ctx)()
+			audit.Field(ctx, "tool", toolName)
+			audit.Field(ctx, "input_tokens", estimateTokens(string(rawParams.Arguments)))
+			defer audit.Phase(ctx, "dispatch")()
 			rawParams.Arguments = normalizeCodingArguments(toolName, rawParams.Arguments)
 			var ss *mcp.ServerSession
 			if s, ok := req.GetSession().(*mcp.ServerSession); ok {
 				ss = s
 			}
 			sid, aid, clientName, wire, _ := resolveCaller(ctx, m, ss, defaultWire, "")
+			if toolName == "Read" || toolName == "Bash" {
+				state := m.codingState(sid)
+				state.mu.Lock()
+				cwd := state.cwd
+				state.mu.Unlock()
+				store.TrackRepeat(ctx, sid, toolName, cwd, rawParams.Arguments)
+			}
+			audit.Field(ctx, "client", aid)
+			audit.Field(ctx, "wire", wire)
+			var budget struct {
+				Max int `json:"max_output_tokens"`
+			}
+			_ = json.Unmarshal(rawParams.Arguments, &budget)
+			if budget.Max < 0 {
+				return codingResult("", errors.New("invalid max_output_tokens")), nil
+			}
 			switch toolName {
 			case "Read", "Write", "Edit", "ApplyPatch", "session":
 				m.taskMu.RLock()
@@ -422,7 +446,7 @@ func (m *Managed) installMiddleware(store *audit.Store, defaultWire string) {
 			if store == nil {
 				res, err := next(ctx, method, req)
 				m.addWorkspaceReminder(sid, toolName, rawParams.Arguments, res, err)
-				return m.budgetResult(sid, toolName, res, err)
+				return m.formatObserved(ctx, sid, aid, toolName, budget.Max, res, err)
 			}
 
 			// Extract optional done_title and explicit session_id for accurate audit attribution on `run`.
@@ -458,12 +482,18 @@ func (m *Managed) installMiddleware(store *audit.Store, defaultWire string) {
 				RawArgs:    auditArgs,
 			})
 
+			audit.Field(ctx, "event_id", evID)
+			audit.Field(ctx, "audit_start_us", time.Since(start).Microseconds())
 			var editDetail editAuditDetail
 			if toolName == "Edit" {
 				ctx = context.WithValue(ctx, editAuditKey{}, &editDetail)
 			}
+			execDone := audit.Phase(ctx, "execute")
 			res, err := next(ctx, method, req)
+			execDone()
+			reminderDone := audit.Phase(ctx, "reminder")
 			m.addWorkspaceReminder(sid, toolName, rawParams.Arguments, res, err)
+			reminderDone()
 			durMS := time.Since(start).Milliseconds()
 
 			finish := audit.FinishToolInput{
@@ -492,8 +522,11 @@ func (m *Managed) installMiddleware(store *audit.Store, defaultWire string) {
 					result["diff_hunks"] = editDetail.Hunks
 				}
 			}
+			audit.Field(ctx, "status", finish.Status)
+			endAudit := audit.Phase(ctx, "audit_finish")
 			store.FinishTool(evID, auditSID, finish)
-			return m.budgetResult(sid, toolName, res, err)
+			endAudit()
+			return m.formatObserved(ctx, sid, aid, toolName, budget.Max, res, err)
 		}
 	})
 }

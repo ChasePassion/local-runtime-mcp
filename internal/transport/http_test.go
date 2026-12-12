@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"net/http"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/hicancan/local-runtime-mcp/internal/audit"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -27,7 +29,13 @@ func TestHTTPTransportAuthenticationHostAndMCP(t *testing.T) {
 			Value string `json:"value"`
 		}{Value: "pong"}, nil
 	})
-	httpServer, err := NewHTTP(server, HTTPConfig{
+	dbPath := filepath.Join(t.TempDir(), "audit.db")
+	store, err := audit.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	httpServer, err := NewHTTP(server, HTTPConfig{Audit: store,
 		Listen: "127.0.0.1:0", BearerToken: testBearerToken, PublicHost: "mcp.example.com",
 	})
 	if err != nil {
@@ -91,6 +99,13 @@ func TestHTTPTransportAuthenticationHostAndMCP(t *testing.T) {
 	tools, err := session.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err = store.Stats(); err != nil {
+		t.Fatal(err)
+	}
+	report, err := audit.Performance(ctx, dbPath, time.Now().Add(-time.Minute), "")
+	if err != nil || len(report.Tools) != 1 || report.Tools[0].Calls != 1 || report.Counts["http"] < 3 {
+		t.Fatalf("%+v %v", report, err)
 	}
 	if len(tools.Tools) != 1 || tools.Tools[0].Name != "ping" {
 		t.Fatalf("tools = %+v", tools.Tools)

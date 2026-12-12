@@ -121,3 +121,37 @@ HTTP、OpenAI 和 Cloudflare 连接每次默认最多等待 15 秒。可在现�
 OAuth 访问令牌有效期为 8 小时。同一客户端在轮转后 60 秒内重试旧刷新令牌，可取回同一组凭据。重试缓存只保存在内存中。超过宽限期或服务重启后重放已用令牌会撤销该授权链。
 
 升级前备份审计数据库。首次启动会将旧版文件检查点转换为 BLAKE2b-256 摘要，保留编码、换行和部分读取状态。回滚旧版时需同步恢复旧版数据库。审计按 32 条或 100 毫秒批量提交，队列满时可能丢弃审计事件。正常退出会等待队列排空。
+
+## 工具并发和任务恢复
+
+同一会话可以同时等待多个后台进程、读文件和提交编辑。同一路径的编辑在提交时串行复核文件版本。并行命令请显式传 `cwd`，以免依赖其他命令完成的先后顺序。工具保持原名。
+
+| 调用 | 用途 |
+|---|---|
+| `Bash(command="python -q", tty=true, yield_time_ms=500)` | 在 PTY 内启动交互程序。指定尺寸时同时提供 `columns` 和 `rows` |
+| `TaskOutput(list=true)` | 找回同一会话的后台任务 ID、描述、工作目录、状态和日志路径 |
+| `TaskOutput(task_id="…", wait_for="output", cursor=0)` | 已有输出立即返回，否则等待输出、退出或超时。下一次传返回的 `next_cursor` |
+| `TaskOutput(task_id="…", until_regex="Epoch 10")` | 在新日志中等待匹配。正则以 64 KiB 窗口、1 KiB 重叠扫描，适合局部模式 |
+| `TaskOutput(task_ids=["…","…"], wait_for="any_completed")` | 任一任务结束或超时时获取各任务快照 |
+| `TaskOutput(task_id="…", input="print(42)\r", wait_for="output")` | 将输入直接送入现有终端。管道通常使用换行符，终端通常使用回车符 |
+| `TaskOutput(task_id="…", interrupt=true)` | 向 PTY 发送 Ctrl+C。管道进程可用 TaskStop |
+| `TaskOutput(task_id="…", eof=true)` | 关闭管道输入或向 PTY 发送 Ctrl+D，终端的解释方式取决于平台及程序 |
+
+省略 `cursor` 时沿用自动推进的任务读偏移。显式游标以日志字节为单位，不会改变自动偏移，适合并发消费者。截断预览后游标指向本次快照末尾，完整数据仍在 `output_path`。进程在远端 HTTP 请求断开后继续执行。恢复范围是同一守护进程、同一会话，重启不会恢复进程。任务完成后，下一次符合条件的 Read、Bash、Grep 或 Glob 可附带一次通知。已读取终态的任务不再提示。通知不主动唤醒客户端。相同命令仍会执行，响应中提示启动时发现的同类运行任务。
+
+## Read 与输出预算
+
+- `tail` 读取最后 N 行，不能与 `offset`、`limit` 同用。大文件尾读从末尾逆向定位，`tail+1` 表示返回范围内的相对行号。`if_changed=true` 可复用相同视图。大文件的范围预览不授予整文件覆盖资格。
+- 前台 Bash 的简单单文件 cat、head、tail、sed -n 和 Get-Content 读取，只有输出与文件视图相符才登记。部分视图只用于可验证的单次精确编辑。发生外部修改时仍须重新 Read。
+- PDF 用 `pages="1-3"` 选择连续的 1 至 8 页，默认第一页。需要当前 Python 的隔离环境可以导入 PyMuPDF。视频用 `start_sec`、`end_sec` 和 `frames` 选择时间范围及 1 至 12 个等距采样帧，默认 6 帧，需要 ffprobe 和 ffmpeg。返回 JPEG 拼图及文本信息。
+- 可为 Read、Bash、TaskOutput、Glob、Grep、run、wait 指定 `max_output_tokens`。文本估算采用 ZCode 的 `estimateTokens`，取 UTF-16 单元数加 U+4E00 至 U+9FFF 字符数，再除以 3 向上取整。TaskOutput 对输出正文分配预算，JSON 元数据另计。图像与模型实际计费不在此估算范围内。
+
+## 观测与报告
+
+新版启动后，在运行目录执行以下命令。也可以通过 `--db` 指定已有数据库。
+
+```powershell
+.\lrmcp.exe audit performance --since 24h --client gemini
+```
+
+报告按客户端和工具汇总调用数、错误、取消、重复、峰值、P50/P95/P99。详细记录位于 `runtime_observations`，通过 `trace_id` 和明细里的 `event_id` 与原审计事件关联。常规清理每 6 小时执行，保留最近 14 天且最多 10 万条观测。系统样本约每 30 秒一条。网络观测只在本机 tailscale 命令可用、Funnel 对应当前监听地址时启用，仅记录代理错误类别和时间。网络时间关联不能证明某次请求失败。HTTP 写入完成也不证明 Gemini 使用了结果。旧版事件没有这些字段，首次升级后报告从新请求开始累计。

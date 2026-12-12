@@ -232,6 +232,7 @@ func (m *IngressManager) startHTTP(ttl time.Duration, explicit bool) ([]runtimeh
 	if err != nil {
 		return nil, err
 	}
+	httpCfg.Audit = m.host.Audit()
 	srv, err := transport.NewHTTP(m.host.RemoteServer("http"), httpCfg)
 	if err != nil {
 		return nil, err
@@ -265,7 +266,12 @@ func (m *IngressManager) startHTTP(ttl time.Duration, explicit bool) ([]runtimeh
 	}
 	m.mu.Unlock()
 	fmt.Fprintf(m.log, "[http] Streamable HTTP listening on http://%s/mcp (auth=%s)\n", addr, m.cfg.HTTP.Auth)
-	return m.startWire("http", addr, ttl, srv.Run)
+	return m.startWire("http", addr, ttl, func(ctx context.Context) error {
+		watch, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go watchFunnel(watch, m.host.Audit(), addr)
+		return srv.Run(ctx)
+	})
 }
 
 func (m *IngressManager) startWire(name, address string, ttl time.Duration, run func(context.Context) error) ([]runtimehost.TunnelStatus, error) {

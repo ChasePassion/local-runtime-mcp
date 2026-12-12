@@ -233,7 +233,11 @@ func (m *Manager) Run(callContext context.Context, options Options) (Result, err
 			return Result{}, fmt.Errorf("manage PTY process: %w", err)
 		}
 		entry.stdin = ptyWriter{terminal}
-		go func() { _, _ = io.Copy(entry.stdout, terminal); close(entry.outputDone) }()
+		var dst io.Writer = entry.stdout
+		if options.Output != nil {
+			dst = io.MultiWriter(dst, options.Output)
+		}
+		go func() { _, _ = io.Copy(dst, terminal); close(entry.outputDone) }()
 	} else {
 		command := exec.Command(program, options.Args...)
 		command.Dir, command.Env = directory, environment
@@ -1024,3 +1028,24 @@ func (b *streamBuffer) Read(cursor int64, complete bool) (value string, start, n
 }
 
 var _ io.Writer = (*streamBuffer)(nil)
+
+// WaitSession waits for output drainage without periodically copying stream buffers.
+func (m *Manager) WaitSession(id string, stop <-chan struct{}) (Result, error) {
+	m.mu.Lock()
+	entry := m.sessions[id]
+	m.mu.Unlock()
+	if entry == nil {
+		return Result{}, errors.New("process session unavailable")
+	}
+	select {
+	case <-entry.done:
+	case <-stop:
+		entry.terminate(false)
+		<-entry.done
+	case <-m.ctx.Done():
+		entry.terminate(false)
+		<-entry.done
+	}
+	m.remove(id)
+	return entry.result(false, OutputCursor{})
+}

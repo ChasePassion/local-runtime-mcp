@@ -25,6 +25,12 @@ func normalizeCodingArguments(name string, raw []byte) []byte {
 	default:
 		return raw
 	}
+	for _, k := range []string{"max_output_tokens", "cursor", "yield_time_ms", "tail_bytes", "columns", "rows", "tail"} {
+		fields[k] = "int"
+	}
+	for _, k := range []string{"tty", "eof", "interrupt", "list", "from_start", "if_changed"} {
+		fields[k] = "bool"
+	}
 	var object map[string]json.RawMessage
 	if json.Unmarshal(raw, &object) != nil {
 		return raw

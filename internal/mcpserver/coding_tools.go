@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/hicancan/local-runtime-mcp/internal/audit"
-	"golang.org/x/crypto/blake2b"
 	"mime"
 	"os"
 	"path/filepath"
@@ -13,18 +11,26 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/hicancan/local-runtime-mcp/internal/audit"
 	"github.com/hicancan/local-runtime-mcp/internal/filesystem"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"golang.org/x/crypto/blake2b"
 )
 
 type codingRecord struct {
-	digest  [32]byte
-	raw     []byte
-	format  filesystem.TextFormat
-	partial bool
+	mtime               int64
+	viewOnly            bool
+	view                string
+	offset, limit, tail int
+	digest              [32]byte
+	raw                 []byte
+	format              filesystem.TextFormat
+	partial             bool
 }
 type codingSession struct {
-	recent         []string
+	largeViews map[string]readView
+	recent     []string
+
 	mu             sync.Mutex
 	cwd, workspace string
 	files          map[string]codingRecord
@@ -83,6 +89,14 @@ func codingResult(text string, err error) *mcp.CallToolResult {
 }
 
 type codingReadInput struct {
+	MaxTokens int     `json:"max_output_tokens,omitempty" jsonschema:"optional ZCode estimated token budget for output text"`
+	Tail      int     `json:"tail,omitempty"`
+	IfChanged bool    `json:"if_changed,omitempty"`
+	Pages     string  `json:"pages,omitempty"`
+	StartSec  float64 `json:"start_sec,omitempty"`
+	EndSec    float64 `json:"end_sec,omitempty"`
+	Frames    int     `json:"frames,omitempty"`
+
 	FilePath string `json:"file_path"`
 	Offset   int    `json:"offset,omitempty"`
 	Limit    int    `json:"limit,omitempty"`
@@ -109,7 +123,7 @@ func codingToolSpecs(m *Managed, fs *filesystem.Service, wire string) []toolSpec
 		sid, _, _, _, _ := resolveCaller(ctx, m, req.Session, wire, "")
 		return m.codingState(sid)
 	}
-	read := tool("Read", "Read file", `Reads a file from the local filesystem.
+	read := tool("Read", "Read file", `Reads a file. tail selects final lines, if_changed reuses an unchanged view. PDF pages: 1 or 1-3. Video: start_sec, end_sec and frames for a contact sheet.
 
 - file_path can be an absolute path or relative to the session working directory (prefer absolute paths when known).
 - Reads up to 2000 lines by default.
@@ -130,7 +144,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 		{name: "Read", readOnly: true, register: func(server *mcp.Server) {
 			mcp.AddTool(server, read, func(ctx context.Context, req *mcp.CallToolRequest, in codingReadInput) (*mcp.CallToolResult, any, error) {
 				s := state(ctx, req)
+				waitDone := audit.Phase(ctx, "session_wait")
 				s.mu.Lock()
+				waitDone()
 				p, e := s.path(in.FilePath)
 				s.mu.Unlock()
 				if e != nil {
@@ -139,7 +155,19 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				if in.Offset < 0 || in.Limit < 0 {
 					return codingResult("", errors.New("offset and limit must be non-negative")), nil, nil
 				}
+				if in.Tail < 0 || in.Tail > 0 && (in.Limit != 0 || in.Offset != 0) {
+					return codingResult("", errors.New("use tail alone without offset or limit")), nil, nil
+				}
+				if result := readMedia(ctx, p, in); result != nil {
+					return result, nil, nil
+				}
+				endIO := audit.Phase(ctx, "read")
+				if result := s.largeView(ctx, p, in); result != nil {
+					endIO()
+					return result, nil, nil
+				}
 				b, e := os.ReadFile(p)
+				endIO()
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
@@ -148,7 +176,15 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					typ := mime.TypeByExtension(ext)
 					return &mcp.CallToolResult{Content: []mcp.Content{&mcp.ImageContent{MIMEType: typ, Data: b}}}, nil, nil
 				}
+				key := codingKey(p)
+				if in.IfChanged {
+					if rec, ok, _ := s.fileRecord(key); ok && !rec.partial && rec.offset == max(1, in.Offset) && rec.limit == in.Limit && rec.tail == in.Tail && rec.digest == blake2b.Sum256(b) {
+						return codingResult("File and requested range unchanged.", nil), nil, nil
+					}
+				}
+				endDecode := audit.Phase(ctx, "decode")
 				text, format, e := filesystem.DecodeCodingText(b)
+				endDecode()
 				lossy := false
 				if e != nil && isTaskArtifact(p) {
 					// Logs may mix legacy output with UTF-8 or end mid-codepoint.
@@ -167,13 +203,16 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				if limit == 0 {
 					limit = 2000
 				}
-				key := codingKey(p)
 				lines := strings.Split(text, "\n")
 				if strings.HasSuffix(text, "\n") {
 					lines = lines[:len(lines)-1]
 				}
 				if text == "" {
 					lines = nil
+				}
+				if in.Tail > 0 {
+					offset = max(1, len(lines)-in.Tail+1)
+					limit = in.Tail
 				}
 				var out strings.Builder
 				partial := lossy
@@ -184,14 +223,20 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				} else {
 					for i := offset - 1; i < len(lines) && i-(offset-1) < limit; i++ {
 						line := fmt.Sprintf("%d\t%s\n", i+1, lines[i])
-						if out.Len()+len(line) > 100*1024 {
+						if out.Len()+len(line) > viewBytes(in.MaxTokens) {
 							partial = true
 							break
 						}
 						out.WriteString(line)
 					}
 				}
-				if e = s.rememberFile(key, codingRecord{raw: b, format: format, partial: partial}); e != nil {
+				if in.MaxTokens > 0 {
+					if n := estimateTokens(out.String()); n > in.MaxTokens {
+						partial = true
+					}
+				}
+				defer audit.Phase(ctx, "checkpoint")()
+				if e = s.rememberFile(key, codingRecord{raw: b, format: format, partial: partial, viewOnly: in.Tail > 0 && in.Tail < len(lines), offset: max(1, in.Offset), limit: in.Limit, tail: in.Tail}); e != nil {
 					return codingResult("", e), nil, nil
 				}
 				if partial {
@@ -210,7 +255,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					return codingResult("", errors.New("write is disabled in read-only mode")), nil, nil
 				}
 				s := state(ctx, req)
+				waitDone := audit.Phase(ctx, "session_wait")
 				s.mu.Lock()
+				waitDone()
 				p, e := s.path(in.FilePath)
 				s.mu.Unlock()
 				if e != nil {
@@ -226,7 +273,7 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				if e != nil && !os.IsNotExist(e) {
 					return codingResult("", e), nil, nil
 				}
-				if exists && (!read || rec.partial) {
+				if exists && (!read || rec.partial || rec.viewOnly) {
 					return codingResult("", errors.New("File has not been read yet. Read it first before writing to it.")), nil, nil
 				}
 				if !exists && read {
@@ -242,7 +289,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					if exists {
 						expected = &rec.digest
 					}
+					end := audit.Phase(ctx, "commit")
 					e = fs.CommitCodingTextHash(ctx, p, expected, data)
+					end()
 					if errors.Is(e, filesystem.ErrStale) {
 						e = staleError(p, rec)
 					}
@@ -266,7 +315,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					return codingResult("", errors.New("edit is disabled in read-only mode")), nil, nil
 				}
 				s := state(ctx, req)
+				waitDone := audit.Phase(ctx, "session_wait")
 				s.mu.Lock()
+				waitDone()
 				p, e := s.path(in.FilePath)
 				s.mu.Unlock()
 				if e != nil {
@@ -304,6 +355,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					if old == "" || old == next {
 						return codingResult("", fmt.Errorf("edits[%d]: old_string must be non-empty and differ from new_string", i)), nil, nil
 					}
+					if rec.viewOnly && (!strings.Contains(rec.view, old) || item.ReplaceAll || len(in.Edits) > 1) {
+						return codingResult("", errors.New("Read the full file before editing outside the Bash view")), nil, nil
+					}
 					match, e := filesystem.FindEditMatch(text, old, item.ReplaceAll)
 					if e != nil {
 						return codingResult("", fmt.Errorf("edits[%d]: %w", i, e)), nil, nil
@@ -315,7 +369,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				}
 				data, e := filesystem.EncodeCodingText(text, rec.format)
 				if e == nil {
+					end := audit.Phase(ctx, "commit")
 					e = fs.CommitCodingTextHash(ctx, p, &rec.digest, data)
+					end()
 				}
 				if errors.Is(e, filesystem.ErrStale) {
 					e = staleError(p, rec)
@@ -324,6 +380,9 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 					return codingResult("", e), nil, nil
 				}
 				rec.raw = data
+				rec.view = ""
+				rec.viewOnly = false
+				rec.offset, rec.limit, rec.tail = 0, 0, 0
 				if e = s.rememberFile(codingKey(p), rec); e != nil {
 					return codingResult("", e), nil, nil
 				}

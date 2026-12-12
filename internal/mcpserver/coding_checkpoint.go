@@ -3,14 +3,16 @@ package mcpserver
 import (
 	"encoding/json"
 	"fmt"
-	"golang.org/x/crypto/blake2b"
 	"os"
 	"slices"
+	"strings"
 
 	"github.com/hicancan/local-runtime-mcp/internal/filesystem"
+	"golang.org/x/crypto/blake2b"
 )
 
 type fileCheckpoint struct {
+	ViewOnly              bool   `json:",omitempty"`
 	Raw                   []byte `json:",omitempty"`
 	Digest                []byte
 	Size, ModTimeUnixNano int64
@@ -61,7 +63,7 @@ func (s *codingSession) fileRecord(key string) (codingRecord, bool, error) {
 	if err = json.Unmarshal(b, &c); err != nil {
 		return codingRecord{}, false, err
 	}
-	rec = codingRecord{format: c.Format, partial: c.Partial}
+	rec = codingRecord{format: c.Format, partial: c.Partial || c.ViewOnly}
 	if c.Raw != nil {
 		rec.digest = blake2b.Sum256(c.Raw)
 	} else if len(c.Digest) == 32 {
@@ -72,13 +74,21 @@ func (s *codingSession) fileRecord(key string) (codingRecord, bool, error) {
 	return rec, true, nil
 }
 func (s *codingSession) rememberFile(key string, rec codingRecord) error {
+	if rec.viewOnly && rec.tail > 0 && len(rec.raw) <= 256<<10 {
+		if text, _, err := filesystem.DecodeCodingText(rec.raw); err == nil {
+			lines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+			rec.view = strings.Join(lines[max(0, len(lines)-rec.tail):], "\n")
+		}
+	}
 	rec.digest = blake2b.Sum256(rec.raw)
-	c := fileCheckpoint{Digest: rec.digest[:], Size: int64(len(rec.raw)), Format: rec.format, Partial: rec.partial}
+	c := fileCheckpoint{Digest: rec.digest[:], Size: int64(len(rec.raw)), Format: rec.format, Partial: rec.partial, ViewOnly: rec.viewOnly}
 	if info, e := os.Stat(key); e == nil {
 		c.ModTimeUnixNano = info.ModTime().UnixNano()
+		rec.mtime = c.ModTimeUnixNano
 	}
 	if len(rec.raw) > 256<<10 {
 		rec.raw = nil
+		rec.view = ""
 	}
 	b, err := json.Marshal(c)
 	if err != nil {

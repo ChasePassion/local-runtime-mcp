@@ -14,10 +14,11 @@ type job struct {
 	barrier chan struct{}
 }
 type batchWriter struct {
-	mu   sync.RWMutex
-	q    chan job
-	done chan struct{}
-	id   atomic.Int64
+	lastUS atomic.Int64
+	mu     sync.RWMutex
+	q      chan job
+	done   chan struct{}
+	id     atomic.Int64
 }
 
 func (w *batchWriter) nextID() int64 {
@@ -51,6 +52,7 @@ func (w *batchWriter) start(db *sql.DB) {
 				}
 			}
 			timer.Stop()
+			start := time.Now()
 			tx, err := db.Begin()
 			var callbacks []func()
 			if err == nil {
@@ -70,8 +72,11 @@ func (w *batchWriter) start(db *sql.DB) {
 			if err != nil {
 				log.Printf("audit batch: %v", err)
 			}
-			for _, cb := range callbacks {
-				cb()
+			w.lastUS.Store(time.Since(start).Microseconds())
+			if err == nil {
+				for _, cb := range callbacks {
+					cb()
+				}
 			}
 			if b := batch[len(batch)-1].barrier; b != nil {
 				close(b)

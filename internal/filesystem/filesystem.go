@@ -19,6 +19,8 @@ import (
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"github.com/hicancan/local-runtime-mcp/internal/audit"
 )
 
 // Service coordinates commits made through one runtime. External writers do not
@@ -39,6 +41,7 @@ func New() *Service {
 }
 
 func (s *Service) acquire(ctx context.Context, path string) (func(), error) {
+	defer audit.Phase(ctx, "path_wait")()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}

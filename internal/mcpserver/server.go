@@ -292,6 +292,7 @@ func (m *Managed) isReadOnlyCall(ctx context.Context) bool {
 }
 
 type runInput struct {
+	MaxTokens      int              `json:"max_output_tokens,omitempty" jsonschema:"optional ZCode estimated token budget for output text"`
 	Title          string           `json:"title" jsonschema:"required concise 4-16 word description of what this step is doing (shown live in lrmcp ui)"`
 	DoneTitle      string           `json:"done_title,omitempty" jsonschema:"optional completed past-tense summary replacing title once finished"`
 	Code           string           `json:"code" jsonschema:"async JavaScript executed in this session's persistent VM with proc, fs, browser, desktop, img, caps, emitImage, inputFiles, inputFile, print, sleep"`
@@ -302,6 +303,7 @@ type runInput struct {
 }
 
 type waitInput struct {
+	MaxTokens int    `json:"max_output_tokens,omitempty" jsonschema:"optional ZCode estimated token budget for output text"`
 	CellID    string `json:"cell_id" jsonschema:"cell_id returned by a running run call"`
 	YieldMS   int    `json:"yield_ms,omitempty" jsonschema:"milliseconds to wait for completion or incremental output (1-60000; default 15000)"`
 	Terminate bool   `json:"terminate,omitempty" jsonschema:"when true, immediately cancel the running cell and all its in-flight sub-operations"`

@@ -87,6 +87,7 @@ func workspaceReminder(s *codingSession, path string, explicit bool) string {
 	s.mu.Lock()
 	cwd := s.cwd
 	workspace := s.workspace
+	s.mu.Unlock()
 	if path == "" {
 		path = cwd
 	} else if !filepath.IsAbs(path) {
@@ -97,10 +98,10 @@ func workspaceReminder(s *codingSession, path string, explicit bool) string {
 		root = workspace
 	}
 	if root == "" {
-		s.mu.Unlock()
 		return ""
 	}
 	key := codingKey(root)
+	s.mu.Lock()
 	if s.injected[key] {
 		s.mu.Unlock()
 		return ""

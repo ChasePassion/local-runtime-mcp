@@ -13,12 +13,15 @@ type ToolPolicy func(name string, readOnly, destructive bool) bool
 // CallMeta carries transport-level caller attribution and optional per-token
 // authorization down to MCP middleware and tool handlers.
 type CallMeta struct {
-	Wire       string
-	AgentID    string
-	SessionID  string
-	ClientName string
-	ReadOnly   bool
-	Policy     ToolPolicy
+	// The SDK detaches cancellation for older MCP protocols. Keep the actual
+	// HTTP disconnect signal separate from explicit tool cancellation.
+	RequestDone <-chan struct{}
+	Wire        string
+	AgentID     string
+	SessionID   string
+	ClientName  string
+	ReadOnly    bool
+	Policy      ToolPolicy
 }
 
 type metaKey struct{}

@@ -82,9 +82,25 @@ func openBrowserURL(target string) error {
 
 func auditCmd(ctx context.Context, args []string, stdout, stderr io.Writer, configPath string) error {
 	if len(args) < 1 {
-		return errors.New("audit requires list, events, show, search, tail, export, or delete")
+		return errors.New("audit requires performance, list, events, show, search, tail, export, or delete")
 	}
 	switch args[0] {
+	case "performance":
+		flags := flagSet("lrmcp audit performance", stderr)
+		window := flags.Duration("since", 24*time.Hour, "report window")
+		client := flags.String("client", "", "filter by client")
+		path := flags.String("db", filepath.Join(filepath.Dir(configPath), "lrmcp-audit.db"), "path to audit database")
+		if err := flags.Parse(args[1:]); err != nil {
+			return err
+		}
+		if *window <= 0 {
+			return errors.New("since must be positive")
+		}
+		report, err := audit.Performance(ctx, *path, time.Now().Add(-*window), *client)
+		if err != nil {
+			return err
+		}
+		return writeJSON(stdout, report)
 	case "list", "sessions":
 		flags := flagSet("lrmcp audit list", stderr)
 		limit := flags.Int("limit", 40, "maximum sessions to return")
@@ -362,7 +378,7 @@ func auditCmd(ctx context.Context, args []string, stdout, stderr io.Writer, conf
 		return writeJSON(stdout, map[string]any{"live": false, "deleted": deleted, "stats": stats})
 
 	default:
-		return errors.New("audit requires list, events, show, search, tail, export, or delete")
+		return errors.New("audit requires performance, list, events, show, search, tail, export, or delete")
 	}
 }
 

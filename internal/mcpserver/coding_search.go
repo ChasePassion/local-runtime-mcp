@@ -16,10 +16,12 @@ import (
 )
 
 type globInput struct {
-	Pattern string `json:"pattern"`
-	Path    string `json:"path,omitempty"`
+	MaxTokens int    `json:"max_output_tokens,omitempty" jsonschema:"optional ZCode estimated token budget for output text"`
+	Pattern   string `json:"pattern"`
+	Path      string `json:"path,omitempty"`
 }
 type grepInput struct {
+	MaxTokens    int    `json:"max_output_tokens,omitempty" jsonschema:"optional ZCode estimated token budget for output text"`
 	Fixed        bool   `json:"fixed_strings,omitempty"`
 	Pattern      string `json:"pattern"`
 	Path         string `json:"path,omitempty"`
