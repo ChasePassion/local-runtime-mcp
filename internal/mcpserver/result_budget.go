@@ -4,10 +4,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
-	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -75,19 +75,32 @@ func persistResult(s *codingSession, value string) (string, error) {
 	}
 	s.artifacts = append(s.artifacts, path)
 	s.mu.Unlock()
-	preview := []byte(value)
-	if len(preview) > 2000 {
-		preview = preview[:2000]
+	if len(value) <= 8192 {
+		return value, nil
 	}
-	for len(preview) > 0 && !utf8.Valid(preview) {
-		preview = preview[:len(preview)-1]
-	}
-	if i := bytes.LastIndexByte(preview, '\n'); i > len(preview)/2 {
-		preview = preview[:i]
-	}
-	return fmt.Sprintf("<persisted-output>\nOutput too large (%.1fKB). Full output saved to: %s\n\nPreview (first 2.0KB):\n%s\n...\n</persisted-output>", float64(len(value))/1024, path, preview), nil
+	return previewRange(strings.NewReader(value), 0, int64(len(value)), 6144, path)
 }
-
+func previewRange(r io.ReaderAt, start, end, tail int64, path string) (string, error) {
+	read := func(at, n int64) (string, error) {
+		b, e := io.ReadAll(io.NewSectionReader(r, at, n))
+		if int64(len(b)) != n && e == nil {
+			e = io.ErrUnexpectedEOF
+		}
+		return strings.ToValidUTF8(string(b), "�"), e
+	}
+	if end-start <= 2048+tail {
+		return read(start, end-start)
+	}
+	head, e := read(start, 2048)
+	if e != nil {
+		return "", e
+	}
+	last, e := read(end-tail, tail)
+	if e != nil {
+		return "", e
+	}
+	return fmt.Sprintf("<persisted-output>\n%s\n... [%d bytes omitted] ...\n%s\nFull output saved to: %s\n</persisted-output>", head, end-start-tail-2048, last, path), nil
+}
 func truncateMiddleWithPath(text, savedPath string) string {
 	runes := []rune(text)
 	if len(runes) <= 11024 {

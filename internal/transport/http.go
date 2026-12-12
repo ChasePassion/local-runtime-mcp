@@ -1,10 +1,13 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"crypto/subtle"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -115,13 +118,16 @@ func NewHTTP(server *mcp.Server, cfg HTTPConfig) (*HTTPServer, error) {
 
 	remoteTokens := append([]RemoteTokenAuth(nil), cfg.RemoteTokens...)
 
-	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
-		Stateless:                    true,
-		JSONResponse:                 true,
-		DisableLocalhostProtection:   true,
-		PropagateRequestCancellation: true,
-		MaxRequestBodyBytes:          32 << 20,
-	})
+	newHandler := func(jsonResponse bool) http.Handler {
+		return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return server }, &mcp.StreamableHTTPOptions{
+			Stateless:                    true,
+			JSONResponse:                 jsonResponse,
+			DisableLocalhostProtection:   true,
+			PropagateRequestCancellation: true,
+			MaxRequestBodyBytes:          32 << 20,
+		})
+	}
+	mcpHandler, progressHandler := newHandler(true), newHandler(false)
 	handler := http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		if !allowedHost(request.Host, publicHost) {
 			http.Error(writer, "forbidden host", http.StatusForbidden)
@@ -200,7 +206,28 @@ func NewHTTP(server *mcp.Server, cfg HTTPConfig) (*HTTPServer, error) {
 			ReadOnly:  tokenReadOnly,
 			Policy:    tokenPolicy,
 		})
-		mcpHandler.ServeHTTP(writer, request.WithContext(ctx))
+		target := mcpHandler
+		// The SDK drops notifications on JSON-only responses. Select SSE only
+		// for callers requesting progress and advertising event-stream support.
+		if request.Method == http.MethodPost && strings.Contains(request.Header.Get("Accept"), "text/event-stream") {
+			body, err := io.ReadAll(http.MaxBytesReader(writer, request.Body, 32<<20))
+			if err != nil {
+				http.Error(writer, err.Error(), http.StatusRequestEntityTooLarge)
+				return
+			}
+			request.Body = io.NopCloser(bytes.NewReader(body))
+			var call struct {
+				Params struct {
+					Meta struct {
+						Token any `json:"progressToken"`
+					} `json:"_meta"`
+				} `json:"params"`
+			}
+			if bytes.Contains(body, []byte("progressToken")) && json.Unmarshal(body, &call) == nil && call.Params.Meta.Token != nil {
+				target = progressHandler
+			}
+		}
+		target.ServeHTTP(writer, request.WithContext(ctx))
 	})
 	return newLoopbackHTTP(cfg.Listen, handler)
 }

@@ -3,14 +3,19 @@ package mcpserver
 import (
 	"encoding/json"
 	"fmt"
+	"golang.org/x/crypto/blake2b"
+	"os"
+	"slices"
 
 	"github.com/hicancan/local-runtime-mcp/internal/filesystem"
 )
 
 type fileCheckpoint struct {
-	Raw     []byte
-	Format  filesystem.TextFormat
-	Partial bool
+	Raw                   []byte `json:",omitempty"`
+	Digest                []byte
+	Size, ModTimeUnixNano int64
+	Format                filesystem.TextFormat
+	Partial               bool
 }
 type directoryCheckpoint struct{ CWD, Workspace string }
 
@@ -39,7 +44,10 @@ func (s *codingSession) saveDirectory() error {
 	return err
 }
 func (s *codingSession) fileRecord(key string) (codingRecord, bool, error) {
-	if rec, ok := s.files[key]; ok {
+	s.mu.Lock()
+	rec, ok := s.files[key]
+	s.mu.Unlock()
+	if ok {
 		return rec, true, nil
 	}
 	if s.store == nil {
@@ -53,29 +61,60 @@ func (s *codingSession) fileRecord(key string) (codingRecord, bool, error) {
 	if err = json.Unmarshal(b, &c); err != nil {
 		return codingRecord{}, false, err
 	}
-	rec := codingRecord{raw: c.Raw, format: c.Format, partial: c.Partial}
-	s.files[key] = rec
+	rec = codingRecord{format: c.Format, partial: c.Partial}
+	if c.Raw != nil {
+		rec.digest = blake2b.Sum256(c.Raw)
+	} else if len(c.Digest) == 32 {
+		copy(rec.digest[:], c.Digest)
+	} else {
+		return rec, false, fmt.Errorf("invalid file checkpoint")
+	}
 	return rec, true, nil
 }
 func (s *codingSession) rememberFile(key string, rec codingRecord) error {
+	rec.digest = blake2b.Sum256(rec.raw)
+	c := fileCheckpoint{Digest: rec.digest[:], Size: int64(len(rec.raw)), Format: rec.format, Partial: rec.partial}
+	if info, e := os.Stat(key); e == nil {
+		c.ModTimeUnixNano = info.ModTime().UnixNano()
+	}
+	if len(rec.raw) > 256<<10 {
+		rec.raw = nil
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if i := slices.Index(s.recent, key); i >= 0 {
+		s.recent = slices.Delete(s.recent, i, i+1)
+	}
+	if rec.raw != nil {
+		s.recent = append(s.recent, key)
+	}
+	if len(s.recent) > 64 {
+		k := s.recent[0]
+		old := s.files[k]
+		old.raw = nil
+		s.files[k] = old
+		s.recent = s.recent[1:]
+	}
 	s.files[key] = rec
 	if s.store == nil {
 		return nil
 	}
-	if err := s.saveDirectory(); err != nil {
-		return fmt.Errorf("checkpoint working directory: %w", err)
+	if err = s.saveDirectory(); err != nil {
+		return err
 	}
-	b, err := json.Marshal(fileCheckpoint{rec.raw, rec.format, rec.partial})
-	if err == nil {
-		err = s.store.PutCheckpoint("coding:"+s.id, key, b)
-	}
-	if err != nil {
-		return fmt.Errorf("file state updated in memory but checkpoint failed; Read before retrying: %w", err)
-	}
-	return nil
+	return s.store.PutCheckpoint("coding:"+s.id, key, b)
 }
 func (s *codingSession) forgetFile(key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	delete(s.files, key)
+	if i := slices.Index(s.recent, key); i >= 0 {
+		s.recent = slices.Delete(s.recent, i, i+1)
+	}
 	if s.store == nil {
 		return nil
 	}

@@ -7,11 +7,16 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
 type patchHunk struct {
+	hintLine  int
+	unified   bool
 	context   string
 	old, next []string
 	eof       bool
@@ -30,8 +35,22 @@ type PatchChange struct {
 func patchHeader(line string) bool {
 	return strings.HasPrefix(line, "*** Add File:") || strings.HasPrefix(line, "*** Update File:") || strings.HasPrefix(line, "*** Delete File:")
 }
+
+var unifiedHeader = regexp.MustCompile(`^@@\s+-(\d+)(?:,\d+)?\s+\+\d+(?:,\d+)?\s+@@(?:\s*(.*))?$`)
+
 func parsePatch(input string) ([]patchSection, error) {
 	lines := strings.Split(strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(input, "\r\n", "\n"), "\r", "\n")), "\n")
+	if patchHeader(lines[0]) {
+		for _, l := range lines[1:] {
+			if patchHeader(l) {
+				return nil, errors.New("multiple files require patch markers")
+			}
+		}
+		lines = append([]string{"*** Begin Patch"}, lines...)
+		if lines[len(lines)-1] != "*** End Patch" {
+			lines = append(lines, "*** End Patch")
+		}
+	}
 	if len(lines) < 3 || lines[0] != "*** Begin Patch" || lines[len(lines)-1] != "*** End Patch" {
 		return nil, errors.New("patch must begin with *** Begin Patch and end with *** End Patch")
 	}
@@ -70,6 +89,9 @@ func parsePatch(input string) ([]patchSection, error) {
 			}
 		}
 		if s.kind == "update" {
+			if i+1 < len(lines) && strings.HasPrefix(lines[i], "--- ") && strings.HasPrefix(lines[i+1], "+++ ") {
+				i += 2
+			}
 			if i < len(lines)-1 && strings.HasPrefix(lines[i], "*** Move to:") {
 				s.move = strings.TrimSpace(strings.TrimPrefix(lines[i], "*** Move to:"))
 				if s.move == "" {
@@ -82,6 +104,11 @@ func parsePatch(input string) ([]patchSection, error) {
 					return nil, fmt.Errorf("invalid hunk header: %s", lines[i])
 				}
 				h := patchHunk{context: strings.TrimSpace(lines[i][2:])}
+				if m := unifiedHeader.FindStringSubmatch(lines[i]); m != nil {
+					h.unified = true
+					h.hintLine, _ = strconv.Atoi(m[1])
+					h.context = m[2]
+				}
 				i++
 				for i < len(lines)-1 && !patchHeader(lines[i]) && !strings.HasPrefix(lines[i], "@@") {
 					line = lines[i]
@@ -173,26 +200,38 @@ func applyHunks(text string, hunks []patchHunk) (string, error) {
 	}
 	var replacements []replacement
 	for _, h := range hunks {
-		if h.context != "" {
+		snippet := func() string {
+			var b strings.Builder
+			at := min(len(lines), max(cursor, h.hintLine-1))
+			for i := max(0, at-8); i < min(len(lines), at+9); i++ {
+				fmt.Fprintf(&b, "\n%d\t%.300s", i+1, lines[i])
+			}
+			return b.String()
+		}
+		if h.context != "" && !h.unified {
 			at := patchFind(lines, []string{h.context}, cursor, false)
 			if at < 0 {
-				return "", fmt.Errorf("hunk context not found: %s", h.context)
+				return "", fmt.Errorf("hunk context not found: %s%s", h.context, snippet())
 			}
 			cursor = at + 1
 		}
 		at := len(lines)
 		old, next := h.old, h.next
+		if h.unified && len(old) == 0 {
+			at = min(len(lines), max(cursor, h.hintLine))
+			cursor = at
+		}
 		if len(h.old) > 0 {
-			at = patchFind(lines, old, cursor, h.eof)
+			at = h.locate(lines, old, cursor)
 			if at < 0 && old[len(old)-1] == "" {
 				old = old[:len(old)-1]
 				if len(next) > 0 && next[len(next)-1] == "" {
 					next = next[:len(next)-1]
 				}
-				at = patchFind(lines, old, cursor, h.eof)
+				at = h.locate(lines, old, cursor)
 			}
 			if at < 0 {
-				return "", errors.New("hunk lines were not found")
+				return "", fmt.Errorf("hunk lines were not found%s", snippet())
 			}
 			cursor = at + len(old)
 		}
@@ -392,4 +431,18 @@ func (s *Service) ApplyCodingPatch(ctx context.Context, cwd, patch string) ([]Pa
 		committed++
 	}
 	return changes, nil
+}
+
+func (h patchHunk) locate(lines, old []string, cursor int) int {
+	if h.hintLine > 0 && !h.eof {
+		target := min(len(lines), h.hintLine-1)
+		for d := 0; d <= 30; d++ {
+			for _, pos := range []int{target - d, target + d} {
+				if pos >= cursor && pos+len(old) <= len(lines) && slices.Equal(lines[pos:pos+len(old)], old) {
+					return pos
+				}
+			}
+		}
+	}
+	return patchFind(lines, old, cursor, h.eof)
 }

@@ -30,7 +30,7 @@ const (
 	refreshLimit    = 16384
 	ticketLifetime  = 10 * time.Minute
 	codeLifetime    = 5 * time.Minute
-	accessLifetime  = time.Hour
+	accessLifetime  = 8 * time.Hour
 	refreshLifetime = 30 * 24 * time.Hour
 	scope           = "mcp"
 )
@@ -92,8 +92,10 @@ type accessGrant struct {
 }
 
 type refreshGrant struct {
-	family [32]byte
-	used   bool
+	usedAt       time.Time
+	access, next string
+	family       [32]byte
+	used         bool
 }
 
 // Server serves OAuth discovery, explicit owner approval, and token endpoints.
@@ -509,6 +511,11 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if refresh.used {
+			if refresh.next != "" && now.Before(refresh.usedAt.Add(time.Minute)) {
+				s.mu.Unlock()
+				writeTokens(w, refresh.access, refresh.next)
+				return
+			}
 			s.revokeFamily(refresh.family)
 			s.persistLocked(now)
 			s.mu.Unlock()
@@ -527,6 +534,15 @@ func (s *Server) token(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		refresh.used = true
+		refresh.usedAt, refresh.access, refresh.next = now, access, nextRefresh
+		time.AfterFunc(time.Minute, func() {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if r, ok := s.refresh[key]; ok {
+				r.access, r.next = "", ""
+				s.refresh[key] = r
+			}
+		})
 		s.refresh[key] = refresh
 		// Slide the family inactivity window on each legitimate refresh so actively
 		// used remote connectors remain authenticated without forced re-approval.

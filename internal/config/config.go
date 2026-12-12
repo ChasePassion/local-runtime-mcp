@@ -156,11 +156,12 @@ type OpenAI struct {
 }
 
 type HTTP struct {
-	Listen      string       `yaml:"listen,omitempty"`
-	PublicHost  string       `yaml:"public_host,omitempty"`
-	Auth        string       `yaml:"auth,omitempty"`
-	BearerToken string       `yaml:"bearer_token,omitempty"`
-	OAuth       oauth.Config `yaml:"oauth,omitempty"`
+	RemoteMaxBlockMS int          `yaml:"remote_max_block_ms,omitempty"`
+	Listen           string       `yaml:"listen,omitempty"`
+	PublicHost       string       `yaml:"public_host,omitempty"`
+	Auth             string       `yaml:"auth,omitempty"`
+	BearerToken      string       `yaml:"bearer_token,omitempty"`
+	OAuth            oauth.Config `yaml:"oauth,omitempty"`
 }
 
 type Cloudflare struct {

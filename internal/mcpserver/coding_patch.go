@@ -15,7 +15,7 @@ type patchInput struct {
 
 func patchToolSpec(m *Managed, fs *filesystem.Service, wire string) toolSpec {
 	t := tool("ApplyPatch", "Apply patch", `Use ApplyPatch for structured, reviewable edits that are easier to express as local diff hunks than exact old_string replacements.
-The patch must start with *** Begin Patch and end with *** End Patch.
+Wrap multiple files in *** Begin Patch and *** End Patch. Single-file sections also accept unified @@ line ranges.
 Use *** Update File: <path> with @@ hunks for existing files. Prefix context lines with a space, removed lines with -, and added lines with +.
 Use *** Add File: <path> for new files and prefix every content line with +.
 Use *** Delete File: <path> only when deleting the file is intentional.
@@ -29,8 +29,9 @@ If verification fails, re-read the relevant range and provide more exact context
 			sid, _, _, _, _ := resolveCaller(ctx, m, req.Session, wire, "")
 			s := m.codingState(sid)
 			s.mu.Lock()
-			defer s.mu.Unlock()
-			changes, err := fs.ApplyCodingPatch(ctx, s.cwd, in.PatchText)
+			cwd := s.cwd
+			s.mu.Unlock()
+			changes, err := fs.ApplyCodingPatch(ctx, cwd, in.PatchText)
 			if err != nil {
 				return codingResult("", err), nil, nil
 			}
@@ -59,11 +60,16 @@ If verification fails, re-read the relevant range and provide more exact context
 					path = change.Move
 				}
 				if change.Kind != "delete" {
-					if err := s.rememberFile(codingKey(path), codingRecord{raw: append([]byte{}, change.Data...), format: change.Format}); err != nil {
+					if err := s.rememberFile(codingKey(path), codingRecord{raw: change.Data, format: change.Format}); err != nil {
 						return codingResult("", err), nil, nil
 					}
 				}
 				out.WriteString("\n" + mark + " " + path)
+				if change.Kind != "delete" {
+					if text, _, e := filesystem.DecodeCodingText(change.Data); e == nil {
+						out.WriteString(diagnostics(path, text))
+					}
+				}
 			}
 			return codingResult(out.String(), nil), nil, nil
 		})

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/hicancan/local-runtime-mcp/internal/audit"
+	"golang.org/x/crypto/blake2b"
 	"mime"
 	"os"
 	"path/filepath"
@@ -17,11 +18,13 @@ import (
 )
 
 type codingRecord struct {
+	digest  [32]byte
 	raw     []byte
 	format  filesystem.TextFormat
 	partial bool
 }
 type codingSession struct {
+	recent         []string
 	mu             sync.Mutex
 	cwd, workspace string
 	files          map[string]codingRecord
@@ -88,11 +91,17 @@ type codingWriteInput struct {
 	FilePath string `json:"file_path"`
 	Content  string `json:"content"`
 }
-type codingEditInput struct {
-	FilePath   string `json:"file_path"`
+type singleEdit struct {
 	Old        string `json:"old_string"`
 	New        string `json:"new_string"`
 	ReplaceAll bool   `json:"replace_all,omitempty"`
+}
+type codingEditInput struct {
+	Edits      []singleEdit `json:"edits,omitempty"`
+	FilePath   string       `json:"file_path"`
+	Old        string       `json:"old_string,omitempty"`
+	New        *string      `json:"new_string,omitempty"`
+	ReplaceAll bool         `json:"replace_all,omitempty"`
 }
 
 func codingToolSpecs(m *Managed, fs *filesystem.Service, wire string) []toolSpec {
@@ -112,7 +121,7 @@ func codingToolSpecs(m *Managed, fs *filesystem.Service, wire string) []toolSpec
 	write := tool("Write", "Write file", `Writes a file to the local filesystem, overwriting if one exists.
 
 When to use: creating a new file, or fully replacing one you've already Read. Overwriting an existing file you haven't Read will fail. For partial changes, use Edit instead.`, true, false, false, false)
-	edit := tool("Edit", "Edit file", `Performs exact string replacement in a file.
+	edit := tool("Edit", "Edit file", `Performs exact string replacement in a file. Supply old_string and new_string or an ordered atomic edits array.
 
 - You must Read the file in this conversation before editing, or the call will fail.
 - old_string must match the file exactly, including indentation, and be unique — the edit fails otherwise. Strip the Read line prefix (line number + tab) before matching.
@@ -122,8 +131,8 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 			mcp.AddTool(server, read, func(ctx context.Context, req *mcp.CallToolRequest, in codingReadInput) (*mcp.CallToolResult, any, error) {
 				s := state(ctx, req)
 				s.mu.Lock()
-				defer s.mu.Unlock()
 				p, e := s.path(in.FilePath)
+				s.mu.Unlock()
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
@@ -182,7 +191,7 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 						out.WriteString(line)
 					}
 				}
-				if e = s.rememberFile(key, codingRecord{raw: append([]byte{}, b...), format: format, partial: partial}); e != nil {
+				if e = s.rememberFile(key, codingRecord{raw: b, format: format, partial: partial}); e != nil {
 					return codingResult("", e), nil, nil
 				}
 				if partial {
@@ -202,8 +211,8 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				}
 				s := state(ctx, req)
 				s.mu.Lock()
-				defer s.mu.Unlock()
 				p, e := s.path(in.FilePath)
+				s.mu.Unlock()
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
@@ -229,22 +238,26 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				}
 				data, e := filesystem.EncodeCodingText(in.Content, f)
 				if e == nil {
-					var expected []byte
+					var expected *[32]byte
 					if exists {
-						expected = rec.raw
+						expected = &rec.digest
 					}
-					e = fs.CommitCodingText(ctx, p, expected, data)
+					e = fs.CommitCodingTextHash(ctx, p, expected, data)
+					if errors.Is(e, filesystem.ErrStale) {
+						e = staleError(p, rec)
+					}
 				}
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
-				if e = s.rememberFile(key, codingRecord{raw: append([]byte{}, data...), format: f}); e != nil {
+				if e = s.rememberFile(key, codingRecord{raw: data, format: f}); e != nil {
 					return codingResult("", e), nil, nil
 				}
+				diag := diagnostics(p, in.Content)
 				if !exists {
-					return codingResult("File created successfully at: "+p+" (file state is current in your context — no need to Read it back)", nil), nil, nil
+					return codingResult("File created successfully at: "+p+" (file state is current in your context — no need to Read it back)"+diag, nil), nil, nil
 				}
-				return codingResult("The file "+p+" has been updated successfully. (file state is current in your context — no need to Read it back)", nil), nil, nil
+				return codingResult("The file "+p+" has been updated successfully. (file state is current in your context — no need to Read it back)"+diag, nil), nil, nil
 			})
 		}},
 		{name: "Edit", register: func(server *mcp.Server) {
@@ -254,8 +267,8 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				}
 				s := state(ctx, req)
 				s.mu.Lock()
-				defer s.mu.Unlock()
 				p, e := s.path(in.FilePath)
+				s.mu.Unlock()
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
@@ -266,34 +279,59 @@ When to use: creating a new file, or fully replacing one you've already Read. Ov
 				if !ok || rec.partial {
 					return codingResult("", errors.New("File has not been read yet. Read it first before writing to it.")), nil, nil
 				}
-				if in.Old == "" || in.Old == in.New {
-					return codingResult("", errors.New("old_string must be non-empty and differ from new_string")), nil, nil
+				raw, e := os.ReadFile(p)
+				if e != nil && !os.IsNotExist(e) {
+					return codingResult("", e), nil, nil
 				}
-				text, _, e := filesystem.DecodeCodingText(rec.raw)
+				if e != nil || blake2b.Sum256(raw) != rec.digest {
+					return codingResult("", staleError(p, rec)), nil, nil
+				}
+				text, _, e := filesystem.DecodeCodingText(raw)
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
-				old := strings.ReplaceAll(in.Old, "\r\n", "\n")
-				match, e := filesystem.FindEditMatch(text, old, in.ReplaceAll)
-				if e != nil {
-					return codingResult("", e), nil, nil
+				if len(in.Edits) == 0 {
+					if in.New == nil {
+						return codingResult("", errors.New("new_string required")), nil, nil
+					}
+					in.Edits = []singleEdit{{in.Old, *in.New, in.ReplaceAll}}
+				} else if in.New != nil || in.Old != "" || in.ReplaceAll {
+					return codingResult("", errors.New("use either edits or single replacement")), nil, nil
 				}
-				data, e := filesystem.EncodeCodingText(match.Replace(text, strings.ReplaceAll(in.New, "\r\n", "\n")), rec.format)
+				for i, item := range in.Edits {
+					old := strings.ReplaceAll(item.Old, "\r\n", "\n")
+					next := strings.ReplaceAll(item.New, "\r\n", "\n")
+					if old == "" || old == next {
+						return codingResult("", fmt.Errorf("edits[%d]: old_string must be non-empty and differ from new_string", i)), nil, nil
+					}
+					match, e := filesystem.FindEditMatch(text, old, item.ReplaceAll)
+					if e != nil {
+						return codingResult("", fmt.Errorf("edits[%d]: %w", i, e)), nil, nil
+					}
+					if len(in.Edits) == 1 {
+						recordEditAudit(ctx, text, next, match)
+					}
+					text = match.Replace(text, next)
+				}
+				data, e := filesystem.EncodeCodingText(text, rec.format)
 				if e == nil {
-					e = fs.CommitCodingText(ctx, p, rec.raw, data)
+					e = fs.CommitCodingTextHash(ctx, p, &rec.digest, data)
+				}
+				if errors.Is(e, filesystem.ErrStale) {
+					e = staleError(p, rec)
 				}
 				if e != nil {
 					return codingResult("", e), nil, nil
 				}
-				rec.raw = append([]byte{}, data...)
+				rec.raw = data
 				if e = s.rememberFile(codingKey(p), rec); e != nil {
 					return codingResult("", e), nil, nil
 				}
-				recordEditAudit(ctx, text, strings.ReplaceAll(in.New, "\r\n", "\n"), match)
+				diag := diagnostics(p, text)
 				if in.ReplaceAll {
-					return codingResult("The file "+p+" has been updated. All occurrences were successfully replaced. (file state is current in your context — no need to Read it back)", nil), nil, nil
+					return codingResult("The file "+p+" has been updated. All occurrences were successfully replaced. (file state is current in your context — no need to Read it back)"+diag, nil), nil, nil
 				}
-				return codingResult("The file "+p+" has been updated successfully. (file state is current in your context — no need to Read it back)", nil), nil, nil
+				return codingResult("The file "+p+" has been updated successfully. (file state is current in your context — no need to Read it back)"+diag, nil), nil, nil
 			})
 		}},
 	}

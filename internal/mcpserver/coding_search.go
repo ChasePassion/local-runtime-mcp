@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -19,6 +20,7 @@ type globInput struct {
 	Path    string `json:"path,omitempty"`
 }
 type grepInput struct {
+	Fixed        bool   `json:"fixed_strings,omitempty"`
 	Pattern      string `json:"pattern"`
 	Path         string `json:"path,omitempty"`
 	Glob         string `json:"glob,omitempty"`
@@ -65,12 +67,18 @@ func searchToolSpecs(m *Managed, wire string) []toolSpec {
 					path = filepath.Join(cwd, path)
 				}
 				s.mu.Unlock()
+				if _, e := os.Stat(path); e != nil {
+					return codingResult("", e), nil, nil
+				}
 				var candidates []string
 				if fd, e := exec.LookPath("fd"); e == nil {
 					cmd := exec.CommandContext(ctx, fd, "--type", "f", "--color", "never", "--exclude", "node_modules", "--print0", "--base-directory", path)
 					cmd.Dir = cwd
 					out, err := cmd.Output()
 					if err != nil {
+						if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+							err = errors.New(string(exit.Stderr))
+						}
 						return codingResult("", err), nil, nil
 					}
 					for _, rel := range strings.Split(string(out), "\x00") {
@@ -149,7 +157,17 @@ func searchToolSpecs(m *Managed, wire string) []toolSpec {
 					}
 				}
 				s.mu.Unlock()
+				check := path
+				if !filepath.IsAbs(check) {
+					check = filepath.Join(cwd, path)
+				}
+				if _, e := os.Stat(check); e != nil {
+					return codingResult("", e), nil, nil
+				}
 				if _, err := exec.LookPath("rg"); err != nil {
+					if in.Fixed {
+						in.Pattern = regexp.QuoteMeta(in.Pattern)
+					}
 					out, err := fallbackGrep(ctx, cwd, path, in)
 					if err != nil {
 						return codingResult("", err), nil, nil
@@ -157,6 +175,9 @@ func searchToolSpecs(m *Managed, wire string) []toolSpec {
 					return codingResult(limitSearchOutput(out, in.Offset, in.HeadLimit), nil), nil, nil
 				}
 				args := []string{"--color=never", "--glob", "!**/node_modules/**"}
+				if in.Fixed {
+					args = append(args, "-F")
+				}
 				switch in.OutputMode {
 				case "", "files_with_matches":
 					args = append(args, "--files-with-matches")
@@ -205,7 +226,11 @@ func searchToolSpecs(m *Managed, wire string) []toolSpec {
 					var exit *exec.ExitError
 					if !errors.As(e, &exit) || exit.ExitCode() != 1 {
 						if exit != nil && len(exit.Stderr) > 0 {
-							e = errors.New(string(exit.Stderr))
+							msg := string(exit.Stderr)
+							if strings.Contains(msg, "regex parse error") {
+								msg += "\nFor literal text use fixed_strings: true"
+							}
+							e = errors.New(msg)
 						}
 						return codingResult("", e), nil, nil
 					}

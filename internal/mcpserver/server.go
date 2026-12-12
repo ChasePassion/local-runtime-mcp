@@ -67,26 +67,28 @@ type ToolFilter func(name string, readOnly, destructive bool) bool
 
 // Dependencies are owned by the Runtime Host, never by a client connection.
 type Dependencies struct {
-	Runtime      *jsrt.Engine
-	Process      *runtimeprocess.Manager
-	Filesystem   *filesystem.Service
-	Browser      *browser.Bridge
-	Computer     computer.Controller
-	Capabilities *capability.Registry
-	Audit        *audit.Store
-	InboundDir   string
-	SkillsDir    string
-	UpstreamMCP  *UpstreamMCPHub
-	Wire         string
-	LocalApps    bool
-	ReadOnly     bool
-	Filter       ToolFilter
+	Runtime          *jsrt.Engine
+	Process          *runtimeprocess.Manager
+	Filesystem       *filesystem.Service
+	Browser          *browser.Bridge
+	Computer         computer.Controller
+	Capabilities     *capability.Registry
+	Audit            *audit.Store
+	InboundDir       string
+	RemoteMaxBlockMS int
+	SkillsDir        string
+	UpstreamMCP      *UpstreamMCPHub
+	Wire             string
+	LocalApps        bool
+	ReadOnly         bool
+	Filter           ToolFilter
 }
 
 // Managed wraps an MCP server whose active tool catalog can be dynamically
 // resynchronized when owner grants or approved webpage capabilities change.
 type Managed struct {
-	Server *mcp.Server
+	remoteMaxBlockMS int
+	Server           *mcp.Server
 
 	mu          sync.Mutex
 	wire        string
@@ -132,7 +134,7 @@ func NewManaged(deps Dependencies) *Managed {
 	}
 	server := mcp.NewServer(
 		&mcp.Implementation{Name: "local-runtime-mcp", Version: Version},
-		&mcp.ServerOptions{Instructions: instructions, Capabilities: &mcp.ServerCapabilities{}},
+		&mcp.ServerOptions{Instructions: instructions + coreSkills(deps.SkillsDir), Capabilities: &mcp.ServerCapabilities{}},
 	)
 
 	engine := deps.Runtime
@@ -149,7 +151,7 @@ func NewManaged(deps Dependencies) *Managed {
 		})
 	}
 
-	managed := &Managed{
+	managed := &Managed{remoteMaxBlockMS: deps.RemoteMaxBlockMS,
 		Server:         server,
 		wire:           deps.Wire,
 		readOnly:       deps.ReadOnly,
@@ -427,6 +429,10 @@ func waitToolSpec(m *Managed, defaultWire string) toolSpec {
 				sid, _, _, _, _ := resolveCaller(ctx, m, req.Session, defaultWire, "")
 				meta := audit.CallMetaFromContext(ctx)
 				enforce := meta.Policy != nil || meta.ReadOnly
+				defer heartbeat(ctx, req, "")()
+				if isRemoteShellWire(defaultWire) && (in.YieldMS > m.blockLimit() || in.YieldMS == 0 && m.blockLimit() < 15000) {
+					in.YieldMS = m.blockLimit()
+				}
 				res, err := m.runtime.Wait(ctx, jsrt.WaitOptions{
 					CellID:         strings.TrimSpace(in.CellID),
 					YieldMS:        in.YieldMS,

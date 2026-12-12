@@ -21,6 +21,10 @@ import (
 )
 
 type codingTask struct {
+	startedAt                                    time.Time
+	readOffset                                   int64
+	readMu                                       sync.Mutex
+	inputCh                                      chan string
 	id, outputPath, cwdPath, scriptPath, command string
 	done                                         chan struct{}
 	stop                                         chan struct{}
@@ -37,6 +41,10 @@ type bashInput struct {
 	CWD         string `json:"cwd,omitempty"`
 }
 type taskOutputInput struct {
+	TailBytes int    `json:"tail_bytes,omitempty"`
+	FromStart bool   `json:"from_start,omitempty"`
+	Input     string `json:"input,omitempty"`
+
 	TaskID  string `json:"task_id"`
 	Block   *bool  `json:"block,omitempty"`
 	Timeout int    `json:"timeout,omitempty"`
@@ -166,34 +174,107 @@ func shellScriptFile(args []string, dir string) ([]string, string, error) {
 }
 
 func taskOutputResult(task *codingTask, completed bool) *mcp.CallToolResult {
+	return task.delta(completed, taskOutputInput{}, 0)
+}
+func (task *codingTask) delta(completed bool, in taskOutputInput, capped int) *mcp.CallToolResult {
+	task.readMu.Lock()
+	defer task.readMu.Unlock()
+	f, e := os.Open(task.outputPath)
+	if e != nil {
+		return codingResult("", e)
+	}
+	defer f.Close()
+	info, e := f.Stat()
+	if e != nil {
+		return codingResult("", e)
+	}
+	end := info.Size()
+	start := min(task.readOffset, end)
+	if in.FromStart {
+		start = 0
+	}
+	delta := end - start
+	tail := int64(in.TailBytes)
+	if tail <= 0 {
+		tail = 8192
+	}
+	tail = min(tail, 24000)
 	status := "running"
-	var exit *int
-	var text string
-	var err error
+	failed := false
+	payload := map[string]any{"task_id": task.id, "elapsed_sec": int(time.Since(task.startedAt).Seconds()), "bytes_total": end, "bytes_delta": delta, "output_path": task.outputPath}
 	if completed {
 		status = "completed"
-		exit = &task.result.ExitCode
-		text, _, err = taskOutput(task)
+		payload["exit_code"] = task.result.ExitCode
+		failed = task.result.ExitCode != 0 && !(task.result.ExitCode == 1 && semanticNoMatchCommand.MatchString(task.command) && !strings.ContainsAny(task.command, "\r\n;|&"))
 		if task.err != nil {
 			status = "failed"
-			exit = nil
+			failed = true
+			delete(payload, "exit_code")
+			payload["error"] = task.err.Error()
 		}
-	} else {
-		text, err = taskSnapshot(task.outputPath)
-		if text == "(Bash completed with no output)" {
-			text = ""
+	} else if delta == 0 {
+		start = max(0, end-1024)
+		payload["no_new_output"] = true
+	}
+	if capped > 0 {
+		payload["wait_capped_ms"] = capped
+	}
+	text, e := previewRange(f, start, end, tail, task.outputPath)
+	if e != nil {
+		return codingResult("", e)
+	}
+	task.readOffset = end
+	payload["output"] = text
+	payload["status"] = status
+	data, _ := json.Marshal(payload)
+	return &mcp.CallToolResult{IsError: failed, Content: []mcp.Content{&mcp.TextContent{Text: string(data)}}}
+}
+func taskTail(path string) string {
+	f, e := os.Open(path)
+	if e != nil {
+		return ""
+	}
+	defer f.Close()
+	info, e := f.Stat()
+	if e != nil {
+		return ""
+	}
+	v, _ := previewRange(f, max(0, info.Size()-2048), info.Size(), 2048, path)
+	return "\n" + v
+}
+func (m *Managed) blockLimit() int {
+	if m.remoteMaxBlockMS > 0 {
+		return min(600000, m.remoteMaxBlockMS)
+	}
+	return 15000
+}
+func heartbeat(ctx context.Context, req *mcp.CallToolRequest, path string) func() {
+	if req == nil || req.Params == nil || req.Session == nil || req.Params.GetProgressToken() == nil {
+		return func() {}
+	}
+	token := req.Params.GetProgressToken()
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		ticker := time.NewTicker(5 * time.Second)
+		defer ticker.Stop()
+		for sec := 5; ; sec += 5 {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				msg := fmt.Sprintf("%ds", sec)
+				if path != "" {
+					if info, e := os.Stat(path); e == nil {
+						msg += fmt.Sprintf(", %d bytes", info.Size())
+					}
+				}
+				if req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: token, Progress: float64(sec), Message: msg}) != nil {
+					return
+				}
+			}
 		}
-	}
-	if err != nil && text == "" {
-		text = err.Error()
-	}
-	payload, _ := json.Marshal(struct {
-		TaskID   string `json:"task_id"`
-		Status   string `json:"status"`
-		ExitCode *int   `json:"exit_code,omitempty"`
-		Output   string `json:"output"`
-	}{task.id, status, exit, text})
-	return &mcp.CallToolResult{IsError: err != nil, Content: []mcp.Content{&mcp.TextContent{Text: string(payload)}}}
+	}()
+	return cancel
 }
 
 var semanticNoMatchCommand = regexp.MustCompile(`(?i)^\s*(?:rg|grep|diff|test|git[\t ]+grep)(?:\s|$)`)
@@ -227,15 +308,7 @@ func taskSnapshot(path string) (string, error) {
 		return "", err
 	}
 	if info.Size() > 30000 {
-		preview, err := io.ReadAll(io.LimitReader(file, 2000))
-		if err != nil {
-			return "", err
-		}
-		preview = []byte(strings.ToValidUTF8(string(preview), "\uFFFD"))
-		if i := strings.LastIndexByte(string(preview), '\n'); i > len(preview)/2 {
-			preview = preview[:i]
-		}
-		return fmt.Sprintf("<persisted-output>\nOutput too large (%.1fKB). Full output saved to: %s\n\nPreview (first 2.0KB):\n%s\n...\n</persisted-output>", float64(info.Size())/1024, path, string(preview)), nil
+		return previewRange(file, 0, info.Size(), 6144, path)
 	}
 	b, err := io.ReadAll(io.LimitReader(file, 30001))
 	if err != nil {
@@ -354,8 +427,12 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 		sid, _, _, _, _ := resolveCaller(ctx, m, req.Session, wire, "")
 		return m.codingState(sid)
 	}
-	bash := tool("Bash", "Execute command", bashToolDescription(wire), true, false, false, true)
-	output := tool("TaskOutput", "Read task output", "Read or wait for a background task started in this session. Returns task_id, status (running/completed/failed), output, and exit_code when completed. block=true waits, block=false snapshots progress.", true, false, true, false)
+	desc := bashToolDescription(wire)
+	if isRemoteShellWire(wire) {
+		desc = strings.Replace(desc, "default 15000, max 600000", fmt.Sprintf("default and maximum wait %d", m.blockLimit()), 1)
+	}
+	bash := tool("Bash", "Execute command", desc, true, false, false, true)
+	output := tool("TaskOutput", "Read task output", "Read or wait for a background task started in this session. Returns task_id, status (running/completed/failed), output, and exit_code when completed. block=true waits, block=false snapshots progress. Reads deltas by default. Use from_start for replay, tail_bytes to adjust preview, input to send stdin including any newline.", true, false, true, false)
 	stop := tool("TaskStop", "Stop task", "Stop a background task started in this session.", true, false, false, true)
 	return []toolSpec{
 		{name: "Bash", register: func(server *mcp.Server) {
@@ -372,6 +449,12 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 				timeout := in.Timeout
 				if timeout == 0 {
 					timeout = defaultBashTimeoutMS(wire)
+					if isRemoteShellWire(wire) {
+						timeout = m.blockLimit()
+					}
+				}
+				if isRemoteShellWire(wire) {
+					timeout = min(timeout, m.blockLimit())
 				}
 				program, args, err := shellCommand(in.Command, in.Shell)
 				if err != nil {
@@ -404,7 +487,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 					os.Remove(file.Name())
 					return codingResult("", err), nil, nil
 				}
-				task := &codingTask{id: shortTaskID(), outputPath: file.Name(), cwdPath: cwdPath, scriptPath: scriptPath, command: in.Command, done: make(chan struct{}), stop: make(chan struct{})}
+				task := &codingTask{inputCh: make(chan string, 16), startedAt: time.Now(), id: shortTaskID(), outputPath: file.Name(), cwdPath: cwdPath, scriptPath: scriptPath, command: in.Command, done: make(chan struct{}), stop: make(chan struct{})}
 				s := get(ctx, req)
 				s.mu.Lock()
 				if s.closed {
@@ -428,7 +511,8 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 				}
 				s.tasks[task.id] = task
 				s.mu.Unlock()
-				startedAt := time.Now()
+				startedAt := task.startedAt
+				defer heartbeat(ctx, req, task.outputPath)()
 				yieldMS := 1
 				if !in.Background {
 					yieldMS = min(timeout, 15000)
@@ -437,13 +521,13 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 					}
 				}
 				res, err := m.process.Run(ctx, runtimeprocess.Options{
-					Program:        program,
-					Args:           args,
-					Directory:      cwd,
-					Environment:    shellEnvironment(cwdPath, scriptPath),
-					Output:         file,
-					YieldTimeMS:    yieldMS,
-					TimeoutSeconds: 86400,
+					Program:       program,
+					Args:          args,
+					Directory:     cwd,
+					Environment:   shellEnvironment(cwdPath, scriptPath),
+					Output:        file,
+					YieldTimeMS:   yieldMS,
+					KeepStdinOpen: true, TimeoutSeconds: 86400,
 				})
 				if err != nil {
 					file.Close()
@@ -467,6 +551,15 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 						defer close(task.done)
 						defer file.Close()
 						defer os.Remove(scriptPath)
+						inputCtx, cancel := context.WithCancel(context.Background())
+						defer cancel()
+						go func() {
+							select {
+							case <-task.stop:
+								cancel()
+							case <-inputCtx.Done():
+							}
+						}()
 						stopping := false
 						for {
 							select {
@@ -485,7 +578,19 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 								}
 							default:
 							}
-							next, e := m.process.Continue(context.Background(), runtimeprocess.ContinueOptions{SessionID: res.SessionID, YieldTimeMS: 1000})
+							var input string
+							select {
+							case input = <-task.inputCh:
+							default:
+							}
+							callCtx := context.Background()
+							if input != "" {
+								callCtx = inputCtx
+							}
+							next, e := m.process.Continue(callCtx, runtimeprocess.ContinueOptions{SessionID: res.SessionID, Stdin: input, YieldTimeMS: 1000})
+							if e != nil && input != "" && inputCtx.Err() != nil {
+								continue
+							}
 							if e != nil {
 								task.err = e
 								return
@@ -510,7 +615,7 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 						select {
 						case <-task.done:
 						case <-timer.C:
-							return codingResult(fmt.Sprintf("Command did not complete within its %ds timeout and was moved to the background (ID: %s). Output file: %s. Use TaskOutput to inspect progress or wait for completion, or TaskStop to terminate.", max(1, (timeout+500)/1000), task.id, task.outputPath), nil), nil, nil
+							return codingResult(fmt.Sprintf("Command did not complete within its %ds timeout and was moved to the background (ID: %s). Output file: %s. Use TaskOutput to inspect progress or wait for completion, or TaskStop to terminate.", max(1, (timeout+500)/1000), task.id, task.outputPath)+taskTail(task.outputPath), nil), nil, nil
 						case <-ctx.Done():
 							task.stopOnce.Do(func() { close(task.stop) })
 							return codingResult("", ctx.Err()), nil, nil
@@ -572,7 +677,34 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 				ms := in.Timeout
 				if ms == 0 {
 					ms = 30000
+					if isRemoteShellWire(wire) {
+						ms = m.blockLimit()
+					}
 				}
+				capped := 0
+				if block && isRemoteShellWire(wire) && ms > m.blockLimit() {
+					ms = m.blockLimit()
+					capped = ms
+				}
+				if len(in.Input) > 16<<20 {
+					return codingResult("", errors.New("stdin exceeds 16 MiB")), nil, nil
+				}
+				if in.Input != "" {
+					if m.isReadOnlyCall(ctx) {
+						return codingResult("", errors.New("stdin disabled in read-only mode")), nil, nil
+					}
+					select {
+					case <-task.done:
+						return codingResult("", errors.New("task completed")), nil, nil
+					default:
+					}
+					select {
+					case task.inputCh <- in.Input:
+					default:
+						return codingResult("", errors.New("stdin queue full")), nil, nil
+					}
+				}
+				defer heartbeat(ctx, req, task.outputPath)()
 				if block {
 					timer := time.NewTimer(time.Duration(ms) * time.Millisecond)
 					defer timer.Stop()
@@ -586,9 +718,9 @@ func shellToolSpecs(m *Managed, wire string) []toolSpec {
 				select {
 				case <-task.done:
 					os.Remove(task.cwdPath)
-					return taskOutputResult(task, true), nil, nil
+					return task.delta(true, in, capped), nil, nil
 				default:
-					return taskOutputResult(task, false), nil, nil
+					return task.delta(false, in, capped), nil, nil
 				}
 			})
 		}},

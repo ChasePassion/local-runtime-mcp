@@ -178,6 +178,7 @@ func TestAuditSessionDoneGuardIsolationAndOrphanBlobGC(t *testing.T) {
 	keepBlob := []byte{0x89, 'P', 'N', 'G', 9, 9, 9}
 	evKeep, _ := store.StartTool(StartToolInput{SessionID: sid, AgentID: "agy", Wire: "local", ToolName: "run"})
 	store.FinishTool(evKeep, sid, FinishToolInput{Status: "ok", ImageData: keepBlob, ImageMIME: "image/png"})
+	store.writer.flush()
 	orphanHash := strings.Repeat("a", 64)
 	orphanPath := filepath.Join(store.blobDir, orphanHash)
 	if err := os.WriteFile(orphanPath, []byte("orphan"), 0o600); err != nil {

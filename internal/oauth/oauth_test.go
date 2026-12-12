@@ -165,7 +165,7 @@ func readTokens(t *testing.T, w *httptest.ResponseRecorder) tokenResult {
 	if err := json.Unmarshal(w.Body.Bytes(), &tokens); err != nil {
 		t.Fatal(err)
 	}
-	if tokens.AccessToken == "" || tokens.RefreshToken == "" || tokens.TokenType != "Bearer" || tokens.ExpiresIn != 3600 || tokens.Scope != "mcp" || tokens.AccessToken == tokens.RefreshToken {
+	if tokens.AccessToken == "" || tokens.RefreshToken == "" || tokens.TokenType != "Bearer" || tokens.ExpiresIn != 28800 || tokens.Scope != "mcp" || tokens.AccessToken == tokens.RefreshToken {
 		t.Fatal("token response is incomplete")
 	}
 	return tokens
@@ -409,6 +409,11 @@ func TestRefreshRotationReuseRevokesWholeFamily(t *testing.T) {
 	if first.RefreshToken == second.RefreshToken || first.AccessToken == second.AccessToken || !f.server.ValidateBearer(second.AccessToken) {
 		t.Fatal("refresh did not issue distinct usable tokens")
 	}
+	retry := readTokens(t, f.request(http.MethodPost, "/oauth/token", refreshParams(first.RefreshToken), nil, true))
+	if retry != second {
+		t.Fatal("rotation changed on retry")
+	}
+	f.advance(time.Minute)
 	assertError(t, f.request(http.MethodPost, "/oauth/token", refreshParams(first.RefreshToken), nil, true), http.StatusBadRequest, "invalid_grant")
 	if f.server.ValidateBearer(first.AccessToken) || f.server.ValidateBearer(second.AccessToken) {
 		t.Fatal("refresh reuse did not revoke the whole token family")
@@ -598,8 +603,8 @@ func TestConcurrentRefreshAndBearerValidation(t *testing.T) {
 			t.Fatalf("unexpected concurrent refresh status %d", status)
 		}
 	}
-	if successes != 1 || f.server.ValidateBearer(tokens.AccessToken) {
-		t.Fatal("refresh race reused a token or kept replayed family valid")
+	if successes != 16 || !f.server.ValidateBearer(tokens.AccessToken) {
+		t.Fatal("concurrent retries failed")
 	}
 }
 

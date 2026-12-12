@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
@@ -14,9 +15,14 @@ const testBearerToken = "0123456789abcdef0123456789abcdef"
 
 func TestHTTPTransportAuthenticationHostAndMCP(t *testing.T) {
 	server := mcp.NewServer(&mcp.Implementation{Name: "transport-test", Version: "1"}, nil)
-	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: "Return pong."}, func(context.Context, *mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, struct {
+	mcp.AddTool(server, &mcp.Tool{Name: "ping", Description: "Return pong."}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, struct {
 		Value string `json:"value"`
 	}, error) {
+		if token := req.Params.GetProgressToken(); token != nil {
+			if err := req.Session.NotifyProgress(ctx, &mcp.ProgressNotificationParams{ProgressToken: token, Progress: 5}); err != nil {
+				t.Error(err)
+			}
+		}
 		return nil, struct {
 			Value string `json:"value"`
 		}{Value: "pong"}, nil
@@ -56,7 +62,8 @@ func TestHTTPTransportAuthenticationHostAndMCP(t *testing.T) {
 	}
 	response.Body.Close()
 
-	client := mcp.NewClient(&mcp.Implementation{Name: "transport-client", Version: "1"}, nil)
+	progress := make(chan float64, 1)
+	client := mcp.NewClient(&mcp.Implementation{Name: "transport-client", Version: "1"}, &mcp.ClientOptions{ProgressNotificationHandler: func(_ context.Context, r *mcp.ProgressNotificationClientRequest) { progress <- r.Params.Progress }})
 	session, err := client.Connect(context.Background(), &mcp.StreamableClientTransport{
 		Endpoint: endpoint,
 		HTTPClient: &http.Client{Transport: bearerRoundTripper{
@@ -68,6 +75,19 @@ func TestHTTPTransportAuthenticationHostAndMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer session.Close()
+	params := &mcp.CallToolParams{Name: "ping", Arguments: map[string]any{}}
+	params.SetProgressToken("p")
+	if _, err = session.CallTool(ctx, params); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case v := <-progress:
+		if v != 5 {
+			t.Fatal(v)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing progress")
+	}
 	tools, err := session.ListTools(context.Background(), nil)
 	if err != nil {
 		t.Fatal(err)

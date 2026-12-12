@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"golang.org/x/crypto/blake2b"
 	"os"
 	"strings"
 	"unicode/utf8"
@@ -92,6 +93,16 @@ func EncodeCodingText(text string, f TextFormat) ([]byte, error) {
 // used by the existing filesystem service, then commits with its atomic writer.
 // A nil expected value requires that the target does not exist.
 func (s *Service) CommitCodingText(ctx context.Context, path string, expected, updated []byte) error {
+	if expected == nil {
+		return s.CommitCodingTextHash(ctx, path, nil, updated)
+	}
+	h := blake2b.Sum256(expected)
+	return s.CommitCodingTextHash(ctx, path, &h, updated)
+}
+
+var ErrStale = errors.New("file has been modified since read")
+
+func (s *Service) CommitCodingTextHash(ctx context.Context, path string, expected *[32]byte, updated []byte) error {
 	resolved, err := resolve(path)
 	if err != nil {
 		return err
@@ -105,7 +116,7 @@ func (s *Service) CommitCodingText(ctx context.Context, path string, expected, u
 	mode := os.FileMode(0644)
 	if errors.Is(err, os.ErrNotExist) {
 		if expected != nil {
-			return errors.New("file has been modified since read")
+			return ErrStale
 		}
 		if err = ensureParent(resolved, true); err != nil {
 			return err
@@ -123,8 +134,8 @@ func (s *Service) CommitCodingText(ctx context.Context, path string, expected, u
 		if e != nil {
 			return e
 		}
-		if !bytes.Equal(current, expected) {
-			return errors.New("file has been modified since read")
+		if blake2b.Sum256(current) != *expected {
+			return ErrStale
 		}
 		mode = info.Mode().Perm()
 	}

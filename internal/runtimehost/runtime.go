@@ -183,8 +183,8 @@ func Start(ctx context.Context, cfg *config.Config) (*Host, error) {
 		Capabilities: registry,
 		Audit:        auditStore,
 		InboundDir:   inboundDir,
-		SkillsDir:    skillsDir,
-		UpstreamMCP:  upstreamMCP,
+		SkillsDir:    skillsDir, RemoteMaxBlockMS: cfg.HTTP.RemoteMaxBlockMS,
+		UpstreamMCP: upstreamMCP,
 	}
 	httpDeps := baseDeps
 	httpDeps.Wire = "http"

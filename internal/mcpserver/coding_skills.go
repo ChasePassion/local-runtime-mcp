@@ -205,3 +205,35 @@ func skillToolSpec(skillsDir string) toolSpec {
 		},
 	}
 }
+
+func coreSkills(dir string) string {
+	entries := scanSkillsDir(dir)
+	var out strings.Builder
+	seen := map[string]bool{}
+	add := func(e skillEntry) {
+		if seen[e.Name] || len(seen) >= 10 {
+			return
+		}
+		desc, _ := truncateSkillBytes(strings.Join(strings.Fields(e.Description), " "), 34)
+		line := "\n" + e.Name + ": " + desc
+		if out.Len()+len(line) > 560 {
+			return
+		}
+		seen[e.Name] = true
+		out.WriteString(line)
+	}
+	for _, name := range []string{"codex-subagent", "bug-fix", "code-review-excellence", "find-docs", "ui-ux-pro-max", "react-best-practices", "test-quality-engineering", "code-simplification"} {
+		for _, e := range entries {
+			if e.Name == name {
+				add(e)
+			}
+		}
+	}
+	for _, e := range entries {
+		add(e)
+	}
+	if out.Len() == 0 {
+		return ""
+	}
+	return "\n# Core Local Skills\nUse Skill(skill=…)" + out.String()
+}

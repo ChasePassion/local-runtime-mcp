@@ -29,6 +29,10 @@ import (
 
 func testSession(t *testing.T, store *audit.Store, readOnly bool) (*mcp.ClientSession, *Managed) {
 	t.Helper()
+	return testWireSession(t, store, readOnly, "local", 0)
+}
+func testWireSession(t *testing.T, store *audit.Store, readOnly bool, wire string, capMS int) (*mcp.ClientSession, *Managed) {
+	t.Helper()
 	ctx := context.Background()
 	procMgr := runtimeprocess.NewManager(ctx)
 	t.Cleanup(func() { _ = procMgr.Close() })
@@ -64,9 +68,9 @@ func testSession(t *testing.T, store *audit.Store, readOnly bool) (*mcp.ClientSe
 		Capabilities: reg,
 		Audit:        store,
 		InboundDir:   t.TempDir(),
-		Wire:         "local",
-		LocalApps:    true,
-		ReadOnly:     readOnly,
+		Wire:         wire, RemoteMaxBlockMS: capMS,
+		LocalApps: true,
+		ReadOnly:  readOnly,
 	})
 
 	cSide, sSide := mcp.NewInMemoryTransports()

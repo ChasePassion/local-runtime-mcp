@@ -157,6 +157,9 @@ type inFlightMeta struct {
 // Store owns the embedded SQLite WAL database, optional blob directory, and
 // real-time subscriber hub.
 type Store struct {
+	cpMu    sync.RWMutex
+	cp      map[[2]string][]byte
+	writer  batchWriter
 	db      *sql.DB
 	dbPath  string
 	blobDir string
@@ -225,7 +228,16 @@ func Open(dbPath string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	store := &Store{
+	if err := compactFiles(db); err != nil {
+		db.Close()
+		return nil, err
+	}
+	cache, err := loadCheckpoints(db)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	store := &Store{cp: cache,
 		db:          db,
 		dbPath:      dbPath,
 		blobDir:     blobDir,
@@ -238,6 +250,7 @@ func Open(dbPath string) (*Store, error) {
 		store.pruneDone = make(chan struct{})
 		go store.pruneLoop()
 	}
+	store.writer.start(db)
 	return store, nil
 }
 
@@ -491,61 +504,54 @@ func (s *Store) StartTool(in StartToolInput) (int64, string) {
 	args := RedactRaw(in.RawArgs)
 	summary := SummarizeTool(in.ToolName, in.RawArgs)
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return 0, sid
-	}
-	if err := upsertSessionExec(tx, sid, aid, in.ClientName, wire, "", "working", now, 1, 0); err != nil {
-		_ = tx.Rollback()
-		return 0, sid
-	}
-	res, err := tx.Exec(`
-		INSERT INTO events (session_id, agent_id, wire, kind, tool_name, summary, args_json, result_json, status, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, '{}', 'running', ?)
-	`, sid, aid, wire, kind, in.ToolName, summary, args, now)
-	if err != nil {
-		_ = tx.Rollback()
-		return 0, sid
-	}
-	id, _ := res.LastInsertId()
-	if err := tx.Commit(); err != nil {
-		return 0, sid
-	}
-
-	s.inFlightMu.Lock()
-	if len(s.inFlight) >= 4096 {
-		clear(s.inFlight)
-	}
-	s.inFlight[id] = inFlightMeta{
-		sessionID: sid,
-		agentID:   aid,
-		wire:      wire,
-		kind:      kind,
-		toolName:  in.ToolName,
-		summary:   summary,
-		argsJSON:  args,
-		createdAt: now,
-	}
-	s.inFlightMu.Unlock()
-
-	if s.hasSubscribers() {
-		ev := Event{
-			ID:        id,
-			SessionID: sid,
-			AgentID:   aid,
-			Wire:      wire,
-			Kind:      kind,
-			ToolName:  in.ToolName,
-			Summary:   summary,
-			ArgsJSON:  args,
-			Status:    "running",
-			CreatedAt: now,
+	id := s.writer.nextID()
+	if !s.writer.enqueue(func(tx *sql.Tx) (func(), error) {
+		if err := upsertSessionExec(tx, sid, aid, in.ClientName, wire, "", "working", now, 1, 0); err != nil {
+			return nil, err
 		}
-		var sessPtr *Session
-		if sess, err := s.getSession(sid); err == nil {
-			sessPtr = &sess
+		_, err := tx.Exec(`INSERT INTO events(id,session_id,agent_id,wire,kind,tool_name,summary,args_json,result_json,status,created_at) VALUES(?,?,?,?,?,?,?,?,'{}','running',?)`, id, sid, aid, wire, kind, in.ToolName, summary, args, now)
+		if err != nil {
+			return nil, err
 		}
-		s.broadcast(LivePacket{Type: "event", Event: &ev, Session: sessPtr})
+		s.inFlightMu.Lock()
+		if len(s.inFlight) >= 4096 {
+			clear(s.inFlight)
+		}
+		s.inFlight[id] = inFlightMeta{
+			sessionID: sid,
+			agentID:   aid,
+			wire:      wire,
+			kind:      kind,
+			toolName:  in.ToolName,
+			summary:   summary,
+			argsJSON:  args,
+			createdAt: now,
+		}
+		s.inFlightMu.Unlock()
+
+		return func() {
+			if s.hasSubscribers() {
+				ev := Event{
+					ID:        id,
+					SessionID: sid,
+					AgentID:   aid,
+					Wire:      wire,
+					Kind:      kind,
+					ToolName:  in.ToolName,
+					Summary:   summary,
+					ArgsJSON:  args,
+					Status:    "running",
+					CreatedAt: now,
+				}
+				var sessPtr *Session
+				if sess, err := s.getSession(sid); err == nil {
+					sessPtr = &sess
+				}
+				s.broadcast(LivePacket{Type: "event", Event: &ev, Session: sessPtr})
+			}
+		}, nil
+	}) {
+		return 0, sid
 	}
 	return id, sid
 }
@@ -566,121 +572,122 @@ func (s *Store) FinishTool(eventID int64, sessionID string, in FinishToolInput) 
 	if len(errText) > 4096 {
 		errText = truncateUTF8(errText, 4096) + "…"
 	}
-	blobHash := ""
-	blobMIME := ""
-	if len(in.ImageData) > 0 && len(in.ImageData) <= maxBlobBytes && strings.HasPrefix(in.ImageMIME, "image/") {
-		if h, err := s.saveBlob(in.ImageData); err == nil {
-			blobHash = h
-			blobMIME = in.ImageMIME
+	in.ImageData = append([]byte(nil), in.ImageData...)
+	in.Result = nil
+	s.writer.enqueue(func(tx *sql.Tx) (func(), error) {
+		blobHash := ""
+		blobMIME := ""
+		if len(in.ImageData) > 0 && len(in.ImageData) <= maxBlobBytes && strings.HasPrefix(in.ImageMIME, "image/") {
+			if h, err := s.saveBlob(in.ImageData); err == nil {
+				blobHash = h
+				blobMIME = in.ImageMIME
+			}
 		}
-	}
-	finalSummary := strings.TrimSpace(in.FinalSummary)
+		finalSummary := strings.TrimSpace(in.FinalSummary)
 
-	s.inFlightMu.Lock()
-	meta, hasMeta := s.inFlight[eventID]
-	if hasMeta {
-		delete(s.inFlight, eventID)
-	}
-	s.inFlightMu.Unlock()
+		s.inFlightMu.Lock()
+		meta, hasMeta := s.inFlight[eventID]
+		if hasMeta {
+			delete(s.inFlight, eventID)
+		}
+		s.inFlightMu.Unlock()
 
-	incErr := 0
-	sessStatus := "active"
-	if status == "error" {
-		incErr = 1
-		sessStatus = "error"
-	}
+		incErr := 0
+		sessStatus := "active"
+		if status == "error" {
+			incErr = 1
+			sessStatus = "error"
+		}
 
-	tx, err := s.db.Begin()
-	if err != nil {
-		return
-	}
-	var res sql.Result
-	if finalSummary != "" {
-		res, err = tx.Exec(`
+		var err error
+		var res sql.Result
+		if finalSummary != "" {
+			res, err = tx.Exec(`
 			UPDATE events
 			SET status = ?, summary = ?, result_json = ?, image_blob = ?, image_mime = ?, error_text = ?, duration_ms = ?
 			WHERE id = ?
 		`, status, finalSummary, resultJSON, blobHash, blobMIME, errText, in.DurationMS, eventID)
-	} else {
-		res, err = tx.Exec(`
+		} else {
+			res, err = tx.Exec(`
 			UPDATE events
 			SET status = ?, result_json = ?, image_blob = ?, image_mime = ?, error_text = ?, duration_ms = ?
 			WHERE id = ?
 		`, status, resultJSON, blobHash, blobMIME, errText, in.DurationMS, eventID)
-	}
-	if err != nil {
-		_ = tx.Rollback()
-		return
-	}
-	if affected, _ := res.RowsAffected(); affected == 0 {
-		_ = tx.Rollback()
-		return
-	}
-	if sessionID != "" {
-		_, _ = tx.Exec(`
+		}
+		if err != nil {
+			return nil, err
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return nil, err
+		}
+		if sessionID != "" {
+			_, _ = tx.Exec(`
 			UPDATE sessions
 			SET status = CASE WHEN status IN ('done', 'closed') THEN status ELSE ? END,
 				error_count = error_count + ?,
 				last_seen_at = ?
 			WHERE id = ?
 		`, sessStatus, incErr, now, sessionID)
-	}
-	if hasMeta {
-		summary := meta.summary
-		if finalSummary != "" {
-			summary = finalSummary
 		}
-		insertFTSEntry(tx, eventID, summary, meta.toolName, meta.argsJSON, resultJSON, errText, meta.agentID)
-	}
-	if err := tx.Commit(); err != nil {
-		return
-	}
-	if !hasMeta {
-		if ev, err := s.getEvent(eventID); err == nil {
-			insertFTSEntry(s.db, ev.ID, ev.Summary, ev.ToolName, ev.ArgsJSON, ev.ResultJSON, ev.ErrorText, ev.AgentID)
-			if s.hasSubscribers() {
-				var sessPtr *Session
-				if sess, err := s.getSession(ev.SessionID); err == nil {
-					sessPtr = &sess
-				}
-				s.broadcast(LivePacket{Type: "event", Event: &ev, Session: sessPtr})
+		if hasMeta {
+			summary := meta.summary
+			if finalSummary != "" {
+				summary = finalSummary
 			}
+			insertFTSEntry(tx, eventID, summary, meta.toolName, meta.argsJSON, resultJSON, errText, meta.agentID)
 		}
-		return
-	}
-	if !s.hasSubscribers() {
-		return
-	}
-	summary := meta.summary
-	if finalSummary != "" {
-		summary = finalSummary
-	}
-	ev := Event{
-		ID:         eventID,
-		SessionID:  meta.sessionID,
-		AgentID:    meta.agentID,
-		Wire:       meta.wire,
-		Kind:       meta.kind,
-		ToolName:   meta.toolName,
-		Summary:    summary,
-		ArgsJSON:   meta.argsJSON,
-		ResultJSON: resultJSON,
-		ImageBlob:  blobHash,
-		ImageMIME:  blobMIME,
-		Status:     status,
-		ErrorText:  errText,
-		DurationMS: in.DurationMS,
-		CreatedAt:  meta.createdAt,
-	}
-	var sessPtr *Session
-	if sess, err := s.getSession(ev.SessionID); err == nil {
-		sessPtr = &sess
-	}
-	s.broadcast(LivePacket{Type: "event", Event: &ev, Session: sessPtr})
+		return func() {
+			if !hasMeta {
+				if ev, err := s.getEvent(eventID); err == nil {
+					insertFTSEntry(s.db, ev.ID, ev.Summary, ev.ToolName, ev.ArgsJSON, ev.ResultJSON, ev.ErrorText, ev.AgentID)
+					if s.hasSubscribers() {
+						var sessPtr *Session
+						if sess, err := s.getSession(ev.SessionID); err == nil {
+							sessPtr = &sess
+						}
+						s.broadcast(LivePacket{Type: "event", Event: &ev, Session: sessPtr})
+					}
+				}
+				return
+			}
+			if !s.hasSubscribers() {
+				return
+			}
+			summary := meta.summary
+			if finalSummary != "" {
+				summary = finalSummary
+			}
+			ev := Event{
+				ID:         eventID,
+				SessionID:  meta.sessionID,
+				AgentID:    meta.agentID,
+				Wire:       meta.wire,
+				Kind:       meta.kind,
+				ToolName:   meta.toolName,
+				Summary:    summary,
+				ArgsJSON:   meta.argsJSON,
+				ResultJSON: resultJSON,
+				ImageBlob:  blobHash,
+				ImageMIME:  blobMIME,
+				Status:     status,
+				ErrorText:  errText,
+				DurationMS: in.DurationMS,
+				CreatedAt:  meta.createdAt,
+			}
+			var sessPtr *Session
+			if sess, err := s.getSession(ev.SessionID); err == nil {
+				sessPtr = &sess
+			}
+			s.broadcast(LivePacket{Type: "event", Event: &ev, Session: sessPtr})
+		}, nil
+	})
 }
 
 // RecordNote persists a human-readable progress milestone from agent_report.
 func (s *Store) RecordNote(in NoteInput) (Event, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return Event{}, nil
 	}
@@ -709,9 +716,9 @@ func (s *Store) RecordNote(in NoteInput) (Event, error) {
 		return Event{}, err
 	}
 	res, err := tx.Exec(`
-		INSERT INTO events (session_id, agent_id, wire, kind, tool_name, summary, args_json, result_json, status, created_at)
-		VALUES (?, ?, ?, 'note', 'session', ?, ?, '{}', ?, ?)
-	`, sid, aid, wire, msg, argsJSON, st, now)
+		INSERT INTO events (id,session_id, agent_id, wire, kind, tool_name, summary, args_json, result_json, status, created_at)
+		VALUES (?, ?, ?, ?, 'note', 'session', ?, ?, '{}', ?, ?)
+	`, s.writer.nextID(), sid, aid, wire, msg, argsJSON, st, now)
 	if err != nil {
 		_ = tx.Rollback()
 		return Event{}, err
@@ -749,6 +756,9 @@ func (s *Store) RecordNote(in NoteInput) (Event, error) {
 
 // RecordSystem logs a runtime lifecycle event (tunnel attach/detach, desktop kill, proposal decision).
 func (s *Store) RecordSystem(kind, summary string, detail any) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return
 	}
@@ -768,9 +778,9 @@ func (s *Store) RecordSystem(kind, summary string, detail any) {
 		return
 	}
 	res, err := tx.Exec(`
-		INSERT INTO events (session_id, agent_id, wire, kind, tool_name, summary, args_json, result_json, status, created_at)
-		VALUES (?, 'lrmcp-daemon', 'system', ?, '', ?, ?, '{}', 'info', ?)
-	`, sid, kind, summary, argsJSON, now)
+		INSERT INTO events (id,session_id, agent_id, wire, kind, tool_name, summary, args_json, result_json, status, created_at)
+		VALUES (?, ?, 'lrmcp-daemon', 'system', ?, '', ?, ?, '{}', 'info', ?)
+	`, s.writer.nextID(), sid, kind, summary, argsJSON, now)
 	if err != nil {
 		_ = tx.Rollback()
 		return
@@ -802,6 +812,9 @@ func (s *Store) RecordSystem(kind, summary string, detail any) {
 
 // GetEvent retrieves one complete audit event by its numeric ID.
 func (s *Store) GetEvent(id int64) (Event, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return Event{}, sql.ErrNoRows
 	}
@@ -831,6 +844,9 @@ func (s *Store) getEvent(id int64) (Event, error) {
 
 // ListSessions returns the most recently active sessions.
 func (s *Store) ListSessions(limit int) ([]Session, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return []Session{}, nil
 	}
@@ -859,6 +875,9 @@ func (s *Store) ListSessions(limit int) ([]Session, error) {
 
 // ListEvents returns filtered timeline events ordered chronologically (oldest first for a session, or newest-N in chronological order).
 func (s *Store) ListEvents(f EventFilter) ([]Event, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return []Event{}, nil
 	}
@@ -940,6 +959,9 @@ func (s *Store) Search(query string, limit int) ([]Event, error) {
 
 // SearchWithOptions executes full-text search and optionally omits bulky args/result payloads.
 func (s *Store) SearchWithOptions(query string, limit int, compact bool) ([]Event, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return []Event{}, nil
 	}
@@ -1000,6 +1022,9 @@ func (s *Store) SearchWithOptions(query string, limit int, compact bool) ([]Even
 
 // MarkSessionClosed marks a session as closed and notifies SSE listeners.
 func (s *Store) MarkSessionClosed(sessionID string) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil || strings.TrimSpace(sessionID) == "" {
 		return
 	}
@@ -1025,6 +1050,9 @@ func (s *Store) DeleteSession(sessionID string) (DeleteResult, error) {
 // Delete atomically removes matching agent timelines and/or sessions along with
 // their FTS5 index entries and unreferenced blobs, optionally compacting SQLite.
 func (s *Store) Delete(req DeleteRequest) (DeleteResult, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil || s.db == nil {
 		return DeleteResult{}, nil
 	}
@@ -1199,6 +1227,9 @@ func dedupeTrimmed(values []string) []string {
 
 // Stats returns aggregate audit database statistics.
 func (s *Store) Stats() (Stats, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return Stats{}, nil
 	}
@@ -1220,6 +1251,9 @@ func (s *Store) Stats() (Stats, error) {
 
 // ExportJSONL writes matching events as standard newline-delimited JSON.
 func (s *Store) ExportJSONL(w io.Writer, sessionID string) error {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil {
 		return nil
 	}
@@ -1282,6 +1316,9 @@ func (s *Store) saveBlob(data []byte) (string, error) {
 
 // GetBlob retrieves a content-addressed image blob by its SHA-256 hex digest.
 func (s *Store) GetBlob(hash string) ([]byte, error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil || !validBlobHash.MatchString(hash) {
 		return nil, errors.New("invalid blob hash")
 	}
@@ -1357,6 +1394,9 @@ func (s *Store) pruneLoop() {
 // Prune enforces event retention limits, compacts FTS5/freelist pages, and
 // garbage-collects unreferenced image blobs older than orphanBlobGrace.
 func (s *Store) Prune() (deletedEvents int64, deletedBlobs int, err error) {
+	if s != nil {
+		s.writer.flush()
+	}
 	if s == nil || s.db == nil {
 		return 0, 0, nil
 	}
@@ -1440,6 +1480,9 @@ func (s *Store) Close() error {
 		}
 	}
 	s.subMu.Unlock()
+	if !alreadyClosed {
+		s.writer.stop()
+	}
 	if !alreadyClosed && s.stopPrune != nil {
 		close(s.stopPrune)
 		<-s.pruneDone
